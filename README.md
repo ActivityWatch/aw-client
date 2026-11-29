@@ -40,10 +40,10 @@ only activity already observed; it does not extend an interval to shutdown
 time or wait for the server to receive the queue. Abrupt termination such as
 SIGKILL or power loss can still lose heartbeat state held only in memory.
 
-If storage rejects a pending heartbeat, `disconnect()` stops the worker but
-raises `OSError` rather than claiming persistence. Unwritten intervals remain
-in that client object for retry: recover storage and call `disconnect()` again
-before exiting. Successfully queued intervals are not queued a second time.
+If storage rejects a pending heartbeat, `disconnect()` stops the worker and
+logs an error without raising. Unwritten intervals remain in that client object
+for retry: recover storage and call `disconnect()` again before exiting.
+Successfully queued intervals are not queued a second time.
 
 For the CLI:
 

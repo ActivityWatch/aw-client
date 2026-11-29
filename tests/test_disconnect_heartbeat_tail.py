@@ -1,6 +1,7 @@
 """Graceful shutdown persists observed intervals, using real offline SQLite queues."""
 
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -32,6 +33,18 @@ def client(monkeypatch, tmp_path):
         c.request_queue.stop()
         c.request_queue.join(timeout=2)
         assert not c.request_queue.is_alive()
+
+
+@contextmanager
+def logs_persist_failure(caplog):
+    """disconnect() must not raise on a rejected write, only log it."""
+    caplog.clear()
+    yield
+    assert [
+        r.levelname
+        for r in caplog.records
+        if "Could not persist pending heartbeats" in r.getMessage()
+    ] == ["ERROR"]
 
 
 def heartbeat(client, seconds, bucket="test", label="same", pulsetime=10):
@@ -125,7 +138,7 @@ def test_context_manager_exit_persists_tail(client):
 
 @pytest.mark.parametrize("error_type", [OSError, sqlite3.OperationalError])
 def test_failed_shutdown_retains_order_and_retries_without_duplicates(
-    client, monkeypatch, error_type
+    client, monkeypatch, error_type, caplog
 ):
     queue = client.request_queue
     real_put = queue._persistqueue.put
@@ -143,7 +156,7 @@ def test_failed_shutdown_retains_order_and_retries_without_duplicates(
     heartbeat(client, 7, label="new", pulsetime=30)
     heartbeat(client, 9, label="new", pulsetime=30)
 
-    with pytest.raises(OSError, match="retry disconnect"):
+    with logs_persist_failure(caplog):
         client.disconnect()
     assert not queue.is_alive()
     assert queue._persistqueue.qsize() == 0
@@ -163,7 +176,9 @@ def test_failed_shutdown_retains_order_and_retries_without_duplicates(
     ]
 
 
-def test_partial_shutdown_failure_only_retries_unwritten_intervals(client, monkeypatch):
+def test_partial_shutdown_failure_only_retries_unwritten_intervals(
+    client, monkeypatch, caplog
+):
     queue = client.request_queue
     real_put = queue._persistqueue.put
     attempts = 0
@@ -180,7 +195,7 @@ def test_partial_shutdown_failure_only_retries_unwritten_intervals(client, monke
     heartbeat(client, 5, bucket="a")
     heartbeat(client, 0, bucket="b")
     heartbeat(client, 7, bucket="b")
-    with pytest.raises(OSError, match="retry disconnect"):
+    with logs_persist_failure(caplog):
         client.disconnect()
     assert list(client.last_heartbeat) == ["b"]
     client.disconnect()
@@ -191,19 +206,23 @@ def test_partial_shutdown_failure_only_retries_unwritten_intervals(client, monke
     ]
 
 
-def test_reconnect_after_failed_disconnect_can_retry_pending_tail(client, monkeypatch):
+def test_reconnect_after_failed_disconnect_can_retry_pending_tail(
+    client, monkeypatch, caplog
+):
     heartbeat(client, 0)
     heartbeat(client, 5)
     with monkeypatch.context() as failing:
         failing.setattr(client.request_queue, "add_request", lambda *args: False)
-        with pytest.raises(OSError, match="retry disconnect"):
+        with logs_persist_failure(caplog):
             client.disconnect()
     client.connect()
     client.disconnect()
     assert [r.data["duration"] for r in reopened_requests(client)] == [5]
 
 
-def test_partial_pending_recovery_keeps_only_unwritten_suffix(client, monkeypatch):
+def test_partial_pending_recovery_keeps_only_unwritten_suffix(
+    client, monkeypatch, caplog
+):
     queue = client.request_queue
     real_put = queue._persistqueue.put
     failing = True
@@ -221,7 +240,7 @@ def test_partial_pending_recovery_keeps_only_unwritten_suffix(client, monkeypatc
     heartbeat(client, 1, label="middle", pulsetime=20)
     heartbeat(client, 2, label="new", pulsetime=30)
     failing = False
-    with pytest.raises(OSError, match="retry disconnect"):
+    with logs_persist_failure(caplog):
         client.disconnect()
     assert len(client._unqueued_heartbeats["test"]) == 1
     # Recovery now uses the recreated worker and the same real SQLite file.
@@ -269,3 +288,11 @@ def test_unexpected_enqueue_error_still_allows_reconnect_and_retry(client, monke
     client.connect()
     client.disconnect()
     assert [r.data["duration"] for r in reopened_requests(client)] == [5]
+
+
+def test_with_block_keeps_original_exception_when_storage_fails(client, monkeypatch):
+    monkeypatch.setattr(client.request_queue, "add_request", lambda *args: False)
+    with pytest.raises(RuntimeError, match="from the block"):
+        with client:
+            heartbeat(client, 0)
+            raise RuntimeError("from the block")

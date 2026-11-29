@@ -536,10 +536,10 @@ class ActivityWatchClient:
     def disconnect(self):
         """Persist observed heartbeat tails and stop the worker (not an HTTP drain).
 
-        Raises OSError if storage rejects a pending heartbeat. The worker is
-        still stopped, but unwritten intervals remain in memory so disconnect()
-        can be retried. Stop heartbeat producers before calling this method.
-        This does not protect against abrupt process termination.
+        Does not raise if storage rejects a pending heartbeat: it logs an
+        error, stops the worker, and keeps the unwritten intervals in memory so
+        a later disconnect() can retry. Stop heartbeat producers before calling
+        this method. This does not protect against abrupt process termination.
         """
         failed = False
         try:
@@ -566,8 +566,9 @@ class ActivityWatchClient:
             self._warned_queue_before_connect = False
 
         if failed:
-            raise OSError(
-                "Could not persist pending heartbeats; retry disconnect() before exiting"
+            logger.error(
+                "Could not persist pending heartbeats; they stay in memory until "
+                "disconnect() is called again and are lost if the process exits"
             )
 
     def wait_for_start(self, timeout: int = 10) -> None:
