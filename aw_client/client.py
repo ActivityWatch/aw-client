@@ -758,11 +758,20 @@ class RequestQueue(threading.Thread):
         batch = []  # type: List[QueuedRequest]
         self._current_batch = batch
         self._batch_in_flight = True
-        while len(batch) < self.BATCH_SIZE:
-            try:
-                batch.append(self._persistqueue.get(block=False))
-            except persistqueue.exceptions.Empty:
-                break
+        try:
+            while len(batch) < self.BATCH_SIZE:
+                try:
+                    batch.append(self._persistqueue.get(block=False))
+                except persistqueue.exceptions.Empty:
+                    break
+        except BaseException:
+            # A non-Empty error (e.g. a SQLite failure) would otherwise leave
+            # the flag set forever and hang wait_for_queue_empty(). Keep it
+            # set only if rows were already popped: those stay in
+            # _current_batch and must still be drained, but an error before
+            # the first pop leaves nothing in flight.
+            self._batch_in_flight = bool(batch)
+            raise
         if not batch:
             # Nothing was popped; there is no in-flight work to wait for.
             self._batch_in_flight = False

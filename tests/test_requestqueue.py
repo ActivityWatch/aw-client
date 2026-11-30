@@ -517,6 +517,30 @@ def test_get_next_batch_publishes_rows_before_finishing(tmp_path, monkeypatch):
     assert len(rq._current_batch) == 1
 
 
+def test_get_next_batch_clears_in_flight_when_pop_fails_before_first_row(
+    tmp_path, monkeypatch
+):
+    """
+    If the very first get() raises a non-Empty error, no row was popped. The
+    in-flight flag must not stay set, or wait_for_queue_empty() would wait
+    forever on a queue that is actually empty.
+    """
+    client = RecordingClient()
+    rq = _fresh_queue(client, tmp_path)
+
+    def failing_get(*args, **kwargs):
+        raise RuntimeError("sqlite failure")
+
+    monkeypatch.setattr(rq._persistqueue, "get", failing_get)
+
+    with pytest.raises(RuntimeError):
+        rq._get_next_batch()
+
+    assert rq._batch_in_flight is False
+    assert rq._current_batch == []
+    assert rq.wait_for_queue_empty(timeout=0) is True
+
+
 def test_dispatch_survives_heartbeat_merge_error(tmp_path, monkeypatch):
     """A heartbeat_merge exception must not kill the queue thread.
 
