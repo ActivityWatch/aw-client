@@ -25,9 +25,14 @@ from typing import (
 from urllib.parse import urlsplit
 
 try:  # POSIX advisory locking; absent on Windows.
-    import fcntl
+    import fcntl as _fcntl
 except ImportError:  # pragma: no cover - Windows
-    fcntl = None  # type: ignore[assignment]
+    _fcntl = None  # type: ignore[assignment]
+
+# Typed as Any: typeshed only declares flock/LOCK_* on POSIX, so a direct
+# attribute access fails mypy when checking on Windows. The runtime path is
+# guarded by the None check below.
+fcntl: Any = _fcntl
 
 import persistqueue
 import requests as req
