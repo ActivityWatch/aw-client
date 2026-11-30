@@ -946,7 +946,7 @@ def test_task_done_commits_before_clearing_in_flight(tmp_path):
     )
     rq._get_next_batch()
 
-    seen = {}
+    seen: dict = {}
     original = rq._persistqueue.task_done
 
     def spy():
