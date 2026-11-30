@@ -803,7 +803,36 @@ def test_partial_retry_does_not_replay_delivered_requests(tmp_path):
     assert rq._get_next() is None
 
 
-@pytest.mark.parametrize("pulsetime", ["1e-05", "1E+1", "1..2"])
+def test_permanent_error_on_merged_request_retries_originals(tmp_path):
+    """
+    A merged request that the server rejects with a permanent error must not
+    drop every heartbeat it folded in. It is split back into its originals and
+    they are dispatched individually, so only a genuinely bad heartbeat is lost.
+    """
+
+    class RejectMergedClient(RecordingClient):
+        def _post(self, endpoint, data, **kwargs):
+            if data.get("duration", 0) > 10:
+                # The coalesced event spans more than one heartbeat.
+                self.post_calls += 1
+                raise _http_error(400)
+            return super()._post(endpoint, data, **kwargs)
+
+    client = RejectMergedClient()
+    rq = _fresh_queue(client, tmp_path)
+    rq.connected = True
+    for i in range(3):
+        rq.add_request("buckets/test/heartbeat?pulsetime=10", _heartbeat(i * 10))
+
+    _drain(rq)
+
+    # One rejected merged request, then the three originals delivered singly.
+    assert client.post_calls == 4
+    assert len(client.posts) == 3
+    assert rq._get_next() is None
+
+
+@pytest.mark.parametrize("pulsetime", ["1e-05", "1E+1", "1..2", "1e999"])
 def test_dispatch_preserves_order_around_unusual_pulsetimes(tmp_path, pulsetime):
     """Parsing failure must not split one bucket into reordered groups."""
     client = RecordingClient()

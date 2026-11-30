@@ -638,7 +638,9 @@ def _parse_heartbeat_endpoint(endpoint: str) -> Optional[Tuple[str, float]]:
         return None
     try:
         pulsetime = float(match.group("pulsetime"))
-    except ValueError:
+    except (ValueError, OverflowError):
+        # float() raises OverflowError (not ValueError) for out-of-range
+        # decimal strings like "1e999"; both must fall back, not raise.
         return None
     if not math.isfinite(pulsetime) or pulsetime < 0:
         return None
@@ -724,6 +726,10 @@ class RequestQueue(threading.Thread):
         # error retries only the failed request - never replays ones that
         # already reached the server - and lets the run loop observe stop().
         self._coalesced_batch = []  # type: List[QueuedRequest]
+        # For each coalesced request, the original queued requests it was
+        # merged from (>1), or None if it was sent verbatim. Used to split a
+        # merged request back into its originals if the server rejects it.
+        self._coalesced_sources = []  # type: List[Optional[List[QueuedRequest]]]
         self._coalesced_index = 0
         # True while a batch is being popped (rows removed from the SQLite
         # queue) but not yet acknowledged. wait_for_queue_empty() must treat
@@ -803,6 +809,7 @@ class RequestQueue(threading.Thread):
                     logger.info("Marking queued request done succeeded again")
                 self._current_batch = []
                 self._coalesced_batch = []
+                self._coalesced_sources = []
                 self._coalesced_index = 0
                 self._batch_in_flight = False
                 return
@@ -883,14 +890,22 @@ class RequestQueue(threading.Thread):
             groups.setdefault(key, []).append(request)
 
         coalesced = []  # type: List[QueuedRequest]
+        sources = []  # type: List[Optional[List[QueuedRequest]]]
 
-        def flush(endpoint: Optional[str], merged: List[Event]) -> None:
-            coalesced.extend(
-                QueuedRequest(endpoint, event.to_json_dict()) for event in merged
-            )
+        def flush(
+            endpoint: Optional[str],
+            merged: List[Event],
+            merged_sources: List[List[QueuedRequest]],
+        ) -> None:
+            for event, merged_from in zip(merged, merged_sources):
+                coalesced.append(QueuedRequest(endpoint, event.to_json_dict()))
+                # Only track provenance for actual merges; a single event
+                # needs no split on a permanent error.
+                sources.append(merged_from if len(merged_from) > 1 else None)
 
         for requests in groups.values():
             merged = []  # type: List[Event]
+            merged_sources = []  # type: List[List[QueuedRequest]]
             merged_endpoint = None  # type: Optional[str]
             for request in requests:
                 parsed = _parse_heartbeat_endpoint(request.endpoint)
@@ -902,11 +917,13 @@ class RequestQueue(threading.Thread):
                 ):
                     # Unknown endpoint shape, non-event payload, or a new
                     # endpoint: close the current run and start a new one.
-                    flush(merged_endpoint, merged)
+                    flush(merged_endpoint, merged, merged_sources)
                     merged = []
+                    merged_sources = []
                     merged_endpoint = None
                 if parsed is None or event is None:
                     coalesced.append(request)
+                    sources.append(None)
                     continue
                 if merged:
                     try:
@@ -919,13 +936,17 @@ class RequestQueue(threading.Thread):
                         merged_event = None
                     if merged_event is not None:
                         merged[-1] = merged_event
+                        merged_sources[-1].append(request)
                         continue
                     # Not mergeable: close the run before starting a new one.
-                    flush(merged_endpoint, merged)
+                    flush(merged_endpoint, merged, merged_sources)
                     merged = []
+                    merged_sources = []
                 merged.append(event)
+                merged_sources.append([request])
                 merged_endpoint = request.endpoint
-            flush(merged_endpoint, merged)
+            flush(merged_endpoint, merged, merged_sources)
+        self._coalesced_sources = sources
         return coalesced
 
     def _dispatch_request(self) -> None:
@@ -945,6 +966,7 @@ class RequestQueue(threading.Thread):
         # reached the server), and the run loop can observe stop() between
         # requests instead of blocking on a long batch.
         request = self._coalesced_batch[self._coalesced_index]
+        permanently_failed = False
         try:
             self.client._post(request.endpoint, request.data)
         except (req.exceptions.ConnectionError, req.exceptions.Timeout):
@@ -989,8 +1011,34 @@ class RequestQueue(threading.Thread):
                 logger.error(
                     f"Request failed ({status_code}), not retrying: {request.data}"
                 )
+                permanently_failed = True
         except Exception:
             logger.exception(f"Unknown error, not retrying: {request.data}")
+            permanently_failed = True
+
+        if permanently_failed:
+            sources = (
+                self._coalesced_sources[self._coalesced_index]
+                if self._coalesced_index < len(self._coalesced_sources)
+                else None
+            )
+            if sources:
+                # A merged request was rejected. Retrying it verbatim would
+                # fail the same way, but dropping it would lose every
+                # heartbeat it folded in. Split it back into its originals
+                # and dispatch them individually: a genuinely bad heartbeat
+                # is then dropped alone, as it was before coalescing.
+                logger.warning(
+                    f"Merged request failed, retrying {len(sources)} originals "
+                    f"individually: {request.endpoint}"
+                )
+                self._coalesced_batch[
+                    self._coalesced_index : self._coalesced_index + 1
+                ] = list(sources)
+                self._coalesced_sources[
+                    self._coalesced_index : self._coalesced_index + 1
+                ] = [None] * len(sources)
+                return
 
         # Handled (delivered or dropped); advance. Acknowledge the batch only
         # once every request in it has been handled.
