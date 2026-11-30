@@ -215,15 +215,49 @@ def test_startup_caps_each_attempt_to_remaining_budget(isolated_client, monkeypa
 
     def timeout_info(*, timeout):
         attempts.append((now[0], timeout))
-        assert 0 < timeout <= min(2, (1 - now[0]) / 2)
+        if now[0] < 1:
+            assert 0 < timeout <= min(2, (1 - now[0]) / 2)
+        else:
+            # The final probe once the budget is spent is bounded by a floor.
+            assert timeout == pytest.approx(min(2, 0.1))
         now[0] += timeout
         raise requests.ReadTimeout("silent peer")
 
     monkeypatch.setattr(client, "get_info", timeout_info)
     with pytest.raises(Exception, match="did not start in time"):
         client.wait_for_start(timeout=1)
-    assert now[0] == pytest.approx(1)
+    # The loop makes a final probe at the deadline (bounded by the 0.1 s floor)
+    # before giving up, so the clock advances slightly past the budget.
+    assert 1 <= now[0] <= 1.1 + 1e-9
     assert len(attempts) >= 2
+
+
+def test_startup_detects_server_ready_in_final_backoff(isolated_client, monkeypatch):
+    """A server that comes up during the last backoff sleep must still be probed.
+
+    The loop's final attempt runs at the deadline (aw-client#132); without it a
+    server that becomes ready inside the final interval would be reported as
+    "did not start in time".
+    """
+    now = [0.0]
+    attempts = []
+    monkeypatch.setattr(client_module, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        client_module, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)
+    )
+    client = ActivityWatchClient("late-ready", request_timeout=2)
+
+    def info(*, timeout):
+        attempts.append(now[0])
+        now[0] += timeout
+        # Ready only at the deadline, after the last backoff sleep.
+        if now[0] >= 1.0:
+            return {}
+        raise requests.ReadTimeout("silent peer")
+
+    monkeypatch.setattr(client, "get_info", info)
+    client.wait_for_start(timeout=1)  # must not raise
+    assert attempts[-1] >= 1.0
 
 
 def test_disconnect_during_bucket_registration(isolated_client):
