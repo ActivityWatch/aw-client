@@ -814,6 +814,38 @@ class RequestQueue(threading.Thread):
                 self._batch_in_flight = False
                 return
 
+    def _requeue_undispatched(self) -> None:
+        """Put requests that were not dispatched back on the persistent queue.
+
+        Popped rows are only deleted by ``_task_done()``, which deletes the
+        whole popped prefix. Without this, stopping mid-batch would leave every
+        popped row on disk, and the next ``RequestQueue`` opened on the same
+        path would resend the requests that were already delivered. Re-putting
+        the undelivered ones (as their originals, not coalesced) and then
+        acknowledging the batch keeps at-least-once delivery without replaying
+        anything the server already accepted.
+        """
+        remaining = self._coalesced_batch[self._coalesced_index :]
+        if not remaining:
+            return
+        sources = self._coalesced_sources[self._coalesced_index :]
+        originals = []  # type: List[QueuedRequest]
+        for request, merged_from in zip(remaining, sources):
+            originals.extend(merged_from if merged_from else [request])
+        try:
+            for request in originals:
+                self._persistqueue.put(request)
+        except (OSError, sqlite3.OperationalError):
+            # Keep the batch unacknowledged so the next run resends it. That
+            # replays the delivered prefix, which is the pre-existing
+            # at-least-once behaviour - preferable to losing events.
+            logger.exception(
+                "Failed to requeue undelivered requests, they will be resent"
+            )
+            return
+        self._task_done()
+>>>>>>> 4318a23 (fix(queue): requeue undelivered requests on graceful stop)
+
     def _create_buckets(self) -> None:
         for bucket in self._registered_buckets:
             self.client.create_bucket(bucket.id, bucket.type)
@@ -1048,18 +1080,25 @@ class RequestQueue(threading.Thread):
 
     def run(self) -> None:
         self._stop_event.clear()
-        while not self.should_stop():
-            # Connect
-            while not self._try_connect():
-                logger.warning(
-                    f"Not connected to server, {self._persistqueue.qsize()} requests in queue"
-                )
-                if self.wait(self._attempt_reconnect_interval):
-                    break
+        try:
+            while not self.should_stop():
+                # Connect
+                while not self._try_connect():
+                    logger.warning(
+                        f"Not connected to server, {self._persistqueue.qsize()} requests in queue"
+                    )
+                    if self.wait(self._attempt_reconnect_interval):
+                        break
 
-            # Dispatch requests until connection is lost or thread should stop
-            while self.connected and not self.should_stop():
-                self._dispatch_request()
+                # Dispatch requests until connection is lost or thread should stop
+                while self.connected and not self.should_stop():
+                    self._dispatch_request()
+        finally:
+            if self.should_stop():
+                # A graceful stop can land between two requests of a batch.
+                # Hand the undelivered ones back to the queue so the next
+                # RequestQueue does not resend the ones already delivered.
+                self._requeue_undispatched()
 
     def stop(self) -> None:
         self._stop_event.set()

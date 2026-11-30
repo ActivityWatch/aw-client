@@ -16,6 +16,7 @@ from logging import basicConfig, DEBUG, WARNING
 
 basicConfig(level=DEBUG)
 
+import persistqueue
 import pytest
 import requests
 
@@ -888,3 +889,74 @@ def test_dispatch_invalid_event_does_not_block_later_heartbeats(
             for key, value in payloads[index].items()
         )
     assert rq.wait_for_queue_empty(timeout=0)
+
+
+def test_stop_mid_batch_does_not_replay_delivered_requests(tmp_path):
+    """
+    A graceful stop between two requests of a batch must not resend the ones
+    already delivered. Popped rows are only deleted by task_done(), which
+    deletes the whole popped prefix, so the undelivered requests have to be
+    put back before the batch is acknowledged; otherwise the next RequestQueue
+    opened on the same path re-reads the entire batch.
+    """
+    client = RecordingClient()
+    rq = _fresh_queue(client, tmp_path)
+    rq.connected = True
+
+    # Different data, so each heartbeat is its own coalesced request.
+    for i in range(4):
+        rq.add_request(
+            "buckets/test/heartbeat?pulsetime=10",
+            _heartbeat(i * 10, data={"title": f"window-{i}"}),
+        )
+
+    rq._dispatch_request()  # window-0 delivered
+    rq._dispatch_request()  # window-1 delivered
+    assert client.post_calls == 2
+
+    # The run loop observes stop() between requests and exits.
+    rq.stop()
+    rq._requeue_undispatched()
+
+    # Reopen the persistent queue the way disconnect() does.
+    reopened = persistqueue.FIFOSQLiteQueue(
+        rq.persistqueue_path, multithreading=True, auto_commit=False
+    )
+    remaining = []
+    while True:
+        try:
+            remaining.append(reopened.get(block=False))
+        except persistqueue.exceptions.Empty:
+            break
+
+    assert [r.data["data"]["title"] for r in remaining] == ["window-2", "window-3"]
+
+
+def test_task_done_commits_before_clearing_in_flight(tmp_path):
+    """
+    wait_for_queue_empty() must not see an empty queue while the popped rows
+    are still uncommitted: _task_done() has to call persistqueue.task_done()
+    before it clears the in-memory batch markers.
+    """
+    client = RecordingClient()
+    rq = _fresh_queue(client, tmp_path)
+    rq.connected = True
+    rq.add_request(
+        "buckets/test/heartbeat?pulsetime=10", _heartbeat(0, data={"title": "a"})
+    )
+    rq._get_next_batch()
+
+    seen = {}
+    original = rq._persistqueue.task_done
+
+    def spy():
+        seen["in_flight"] = rq._batch_in_flight
+        seen["batch"] = list(rq._current_batch)
+        original()
+
+    rq._persistqueue.task_done = spy  # type: ignore[method-assign]
+    rq._task_done()
+
+    assert seen["in_flight"] is True
+    assert seen["batch"], "the batch must still be visible while the delete commits"
+    assert rq._get_next() is None
