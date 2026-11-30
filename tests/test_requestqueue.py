@@ -932,6 +932,57 @@ def test_stop_mid_batch_does_not_replay_delivered_requests(tmp_path):
     assert [r.data["data"]["title"] for r in remaining] == ["window-2", "window-3"]
 
 
+def test_stop_mid_batch_keeps_undelivered_before_newer_requests(tmp_path):
+    """
+    Undelivered rows of a stopped batch must stay ahead of heartbeats queued
+    while that batch was in flight. Re-putting them at the tail assigns fresh,
+    higher keys, so they would be sent after the newer heartbeats - breaking
+    per-bucket order across a restart and turning the older ones into
+    duplicate events on the server.
+    """
+    client = RecordingClient()
+    rq = _fresh_queue(client, tmp_path)
+    rq.connected = True
+
+    # Different data, so each heartbeat is its own coalesced request.
+    for i in range(4):
+        rq.add_request(
+            "buckets/test/heartbeat?pulsetime=10",
+            _heartbeat(i * 10, data={"title": f"window-{i}"}),
+        )
+
+    rq._dispatch_request()  # window-0 delivered
+    rq._dispatch_request()  # window-1 delivered
+    assert client.post_calls == 2
+
+    # A newer heartbeat is queued while the batch is still in flight.
+    rq.add_request(
+        "buckets/test/heartbeat?pulsetime=10",
+        _heartbeat(40, data={"title": "window-4"}),
+    )
+
+    rq.stop()
+    rq._requeue_undispatched()
+
+    reopened = persistqueue.FIFOSQLiteQueue(
+        rq.persistqueue_path, multithreading=True, auto_commit=False
+    )
+    remaining = []
+    while True:
+        try:
+            remaining.append(reopened.get(block=False))
+        except persistqueue.exceptions.Empty:
+            break
+
+    # The undelivered older heartbeats must precede the newer one, and the
+    # delivered ones must not be replayed.
+    assert [r.data["data"]["title"] for r in remaining] == [
+        "window-2",
+        "window-3",
+        "window-4",
+    ]
+
+
 def test_task_done_commits_before_clearing_in_flight(tmp_path):
     """
     wait_for_queue_empty() must not see an empty queue while the popped rows

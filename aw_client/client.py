@@ -20,6 +20,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Set,  # noqa: F401 - used by the type comment in _requeue_undispatched
     Tuple,
     Union,
 )
@@ -721,15 +722,21 @@ class RequestQueue(threading.Thread):
         # dropping them. A single task_done() deletes every row <= the cursor,
         # i.e. the whole batch, so no per-item bookkeeping is needed.
         self._current_batch = []  # type: List[QueuedRequest]
+        # The persistqueue rowid of each row in `_current_batch`, in the same
+        # order. Kept so a graceful stop can delete exactly the rows that were
+        # delivered and leave the rest on disk in their original position
+        # (see `_requeue_undispatched`).
+        self._current_batch_pqids = []  # type: List[int]
         # `_current_batch` after coalescing, plus how many of those have been
         # handled. Dispatching one coalesced request per call means a transient
         # error retries only the failed request - never replays ones that
         # already reached the server - and lets the run loop observe stop().
         self._coalesced_batch = []  # type: List[QueuedRequest]
         # For each coalesced request, the original queued requests it was
-        # merged from (>1), or None if it was sent verbatim. Used to split a
-        # merged request back into its originals if the server rejects it.
-        self._coalesced_sources = []  # type: List[Optional[List[QueuedRequest]]]
+        # built from (one for a verbatim send, several for a merge). Used to
+        # split a merged request back into its originals if the server rejects
+        # it, and to tell which popped rows were delivered on a graceful stop.
+        self._coalesced_sources = []  # type: List[List[QueuedRequest]]
         self._coalesced_index = 0
         # True while a batch is being popped (rows removed from the SQLite
         # queue) but not yet acknowledged. wait_for_queue_empty() must treat
@@ -743,9 +750,11 @@ class RequestQueue(threading.Thread):
         # request. Used by tests/callers that only need one item.
         if not self._current_batch:
             try:
-                self._current_batch = [self._persistqueue.get(block=False)]
+                entry = self._persistqueue.get(block=False, raw=True)
             except persistqueue.exceptions.Empty:
                 return None
+            self._current_batch = [entry["data"]]
+            self._current_batch_pqids = [entry["pqid"]]
         return self._current_batch[0]
 
     def _get_next_batch(self) -> List[QueuedRequest]:
@@ -762,14 +771,18 @@ class RequestQueue(threading.Thread):
         # the list) is what closes the gap. Appends land in the same list
         # object _current_batch references.
         batch = []  # type: List[QueuedRequest]
+        batch_pqids = []  # type: List[int]
         self._current_batch = batch
+        self._current_batch_pqids = batch_pqids
         self._batch_in_flight = True
         try:
             while len(batch) < self.BATCH_SIZE:
                 try:
-                    batch.append(self._persistqueue.get(block=False))
+                    entry = self._persistqueue.get(block=False, raw=True)
                 except persistqueue.exceptions.Empty:
                     break
+                batch.append(entry["data"])
+                batch_pqids.append(entry["pqid"])
         except BaseException:
             # A non-Empty error (e.g. a SQLite failure) would otherwise leave
             # the flag set forever and hang wait_for_queue_empty(). Keep it
@@ -808,6 +821,7 @@ class RequestQueue(threading.Thread):
                 if failing:
                     logger.info("Marking queued request done succeeded again")
                 self._current_batch = []
+                self._current_batch_pqids = []
                 self._coalesced_batch = []
                 self._coalesced_sources = []
                 self._coalesced_index = 0
@@ -815,36 +829,69 @@ class RequestQueue(threading.Thread):
                 return
 
     def _requeue_undispatched(self) -> None:
-        """Put requests that were not dispatched back on the persistent queue.
+        """Leave undelivered rows on disk, delete the delivered ones.
 
-        Popped rows are only deleted by ``_task_done()``, which deletes the
-        whole popped prefix. Without this, stopping mid-batch would leave every
-        popped row on disk, and the next ``RequestQueue`` opened on the same
-        path would resend the requests that were already delivered. Re-putting
-        the undelivered ones (as their originals, not coalesced) and then
-        acknowledging the batch keeps at-least-once delivery without replaying
-        anything the server already accepted.
+        Popped rows are only deleted when acknowledged. On a graceful stop the
+        delivered rows must be deleted while the undelivered ones stay exactly
+        where they are, in their original position: re-putting them at the
+        tail (``put`` assigns a fresh, higher key) would move them behind
+        heartbeats queued while the batch was in flight - and behind the
+        unpopped rest of a large backlog - breaking each bucket's order across
+        a restart and turning them into duplicate events on the server.
+
+        Deleting only the delivered rowids and rewinding the cursor to the
+        first undelivered row keeps at-least-once delivery, preserves order,
+        and never replays anything the server already accepted.
         """
-        remaining = self._coalesced_batch[self._coalesced_index :]
-        if not remaining:
+        if not self._current_batch:
             return
-        sources = self._coalesced_sources[self._coalesced_index :]
-        originals = []  # type: List[QueuedRequest]
-        for request, merged_from in zip(remaining, sources):
-            originals.extend(merged_from if merged_from else [request])
+
+        pqid_by_objid = {
+            id(request): pqid
+            for request, pqid in zip(self._current_batch, self._current_batch_pqids)
+        }
+        delivered_pqids = set()  # type: Set[int]
+        for index in range(min(self._coalesced_index, len(self._coalesced_batch))):
+            for original in self._coalesced_sources[index]:
+                pqid = pqid_by_objid.get(id(original))
+                if pqid is not None:
+                    delivered_pqids.add(pqid)
+
+        undelivered_pqids = [
+            pqid for pqid in pqid_by_objid.values() if pqid not in delivered_pqids
+        ]
+        if not undelivered_pqids:
+            # Everything popped was delivered (or dropped): acknowledge the
+            # whole batch as usual.
+            self._task_done()
+            return
+
         try:
-            for request in originals:
-                self._persistqueue.put(request)
+            # Delete only the delivered rows; the undelivered ones remain on
+            # disk untouched, in their original order.
+            for pqid in delivered_pqids:
+                self._persistqueue._delete(pqid, op="=")
         except (OSError, sqlite3.OperationalError):
             # Keep the batch unacknowledged so the next run resends it. That
             # replays the delivered prefix, which is the pre-existing
             # at-least-once behaviour - preferable to losing events.
             logger.exception(
-                "Failed to requeue undelivered requests, they will be resent"
+                "Failed to acknowledge delivered requests, they will be resent"
             )
             return
-        self._task_done()
->>>>>>> 4318a23 (fix(queue): requeue undelivered requests on graceful stop)
+
+        # Rewind the cursor below the earliest undelivered row so the next
+        # get() re-reads it, and put the still-queued rows back on the size
+        # counter (each pop decremented it; we are not deleting these).
+        self._persistqueue.cursor = min(undelivered_pqids) - 1
+        self._persistqueue.total += len(undelivered_pqids)
+
+        self._current_batch = []
+        self._current_batch_pqids = []
+        self._coalesced_batch = []
+        self._coalesced_sources = []
+        self._coalesced_index = 0
+        self._batch_in_flight = False
 
     def _create_buckets(self) -> None:
         for bucket in self._registered_buckets:
@@ -922,7 +969,7 @@ class RequestQueue(threading.Thread):
             groups.setdefault(key, []).append(request)
 
         coalesced = []  # type: List[QueuedRequest]
-        sources = []  # type: List[Optional[List[QueuedRequest]]]
+        sources = []  # type: List[List[QueuedRequest]]
 
         def flush(
             endpoint: Optional[str],
@@ -931,9 +978,10 @@ class RequestQueue(threading.Thread):
         ) -> None:
             for event, merged_from in zip(merged, merged_sources):
                 coalesced.append(QueuedRequest(endpoint, event.to_json_dict()))
-                # Only track provenance for actual merges; a single event
-                # needs no split on a permanent error.
-                sources.append(merged_from if len(merged_from) > 1 else None)
+                # Always track the originals: a merge needs them to split on a
+                # permanent error, and a graceful stop needs them to tell which
+                # popped rows were delivered.
+                sources.append(merged_from)
 
         for requests in groups.values():
             merged = []  # type: List[Event]
@@ -955,7 +1003,7 @@ class RequestQueue(threading.Thread):
                     merged_endpoint = None
                 if parsed is None or event is None:
                     coalesced.append(request)
-                    sources.append(None)
+                    sources.append([request])
                     continue
                 if merged:
                     try:
@@ -1052,9 +1100,9 @@ class RequestQueue(threading.Thread):
             sources = (
                 self._coalesced_sources[self._coalesced_index]
                 if self._coalesced_index < len(self._coalesced_sources)
-                else None
+                else []
             )
-            if sources:
+            if len(sources) > 1:
                 # A merged request was rejected. Retrying it verbatim would
                 # fail the same way, but dropping it would lose every
                 # heartbeat it folded in. Split it back into its originals
@@ -1069,7 +1117,7 @@ class RequestQueue(threading.Thread):
                 ] = list(sources)
                 self._coalesced_sources[
                     self._coalesced_index : self._coalesced_index + 1
-                ] = [None] * len(sources)
+                ] = [[original] for original in sources]
                 return
 
         # Handled (delivered or dropped); advance. Acknowledge the batch only
