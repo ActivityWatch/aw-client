@@ -169,6 +169,24 @@ def test_failed_adoption_leaves_legacy_in_place_and_warns(
     assert "could not adopt" in caplog.text.lower()
 
 
+def test_unusable_adoption_lock_does_not_fail_construction(
+    config, tmp_path, monkeypatch, caplog
+):
+    # A lock file owned by another user (e.g. a watcher once run under sudo) or
+    # an unsupported flock on a network home makes os.open/flock raise OSError.
+    # The constructor must still succeed and leave the backlog in place.
+    legacy_path = _legacy_queue(tmp_path)
+
+    def refuse(legacy):
+        raise PermissionError("synthetic lock failure")
+
+    monkeypatch.setattr(client_module, "_legacy_queue_lock", refuse)
+    client = ActivityWatchClient("queue-test", port=15601)
+    assert client.request_queue._get_next() is None
+    assert legacy_path.is_dir()
+    assert "could not adopt" in caplog.text.lower()
+
+
 def test_profiles_do_not_adopt_each_others_legacy_backlog(config, tmp_path):
     legacy_path = _legacy_queue(tmp_path)
     other = ActivityWatchClient("queue-test", port=15601, profile="research")

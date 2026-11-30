@@ -776,7 +776,19 @@ class RequestQueue(threading.Thread):
                     f"{self.client.client_name}{suffix}.v{self.VERSION}."
                     f"destination-{destination_id}.persistqueue",
                 )
-                _adopt_legacy_queue(legacy_path, persistqueue_path)
+                try:
+                    _adopt_legacy_queue(legacy_path, persistqueue_path)
+                except OSError as e:
+                    # The lock file or flock() can fail (e.g. another user owns
+                    # a 0600 lock file, or flock is unsupported on a network
+                    # home). Adoption is best-effort: log and leave the backlog
+                    # in place rather than failing to construct the client.
+                    logger.warning(
+                        "Could not adopt legacy queue %s for this server (%s); "
+                        "pending heartbeats stay in the legacy queue",
+                        legacy_path,
+                        e,
+                    )
 
         logger.debug(f"queue path '{persistqueue_path}'")
         self.persistqueue_path = persistqueue_path
