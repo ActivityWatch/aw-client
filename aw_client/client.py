@@ -725,6 +725,11 @@ class RequestQueue(threading.Thread):
         # already reached the server - and lets the run loop observe stop().
         self._coalesced_batch = []  # type: List[QueuedRequest]
         self._coalesced_index = 0
+        # True while a batch is being popped (rows removed from the SQLite
+        # queue) but not yet acknowledged. wait_for_queue_empty() must treat
+        # this as "not empty" even before the first row lands in
+        # _current_batch: get() removes a row before it is appended.
+        self._batch_in_flight = False
         self._queue_write_failing = False
 
     def _get_next(self) -> Optional[QueuedRequest]:
@@ -744,13 +749,23 @@ class RequestQueue(threading.Thread):
         # mid-batch leaves every popped request on disk for the next run.
         if self._current_batch:
             return self._current_batch
+        # Mark a batch in flight and publish the list before popping so a
+        # concurrent wait_for_queue_empty() never sees qsize() == 0 with an
+        # empty _current_batch while rows sit only in a local variable.
+        # get() removes a row before append() adds it, so the flag (not just
+        # the list) is what closes the gap. Appends land in the same list
+        # object _current_batch references.
         batch = []  # type: List[QueuedRequest]
+        self._current_batch = batch
+        self._batch_in_flight = True
         while len(batch) < self.BATCH_SIZE:
             try:
                 batch.append(self._persistqueue.get(block=False))
             except persistqueue.exceptions.Empty:
                 break
-        self._current_batch = batch
+        if not batch:
+            # Nothing was popped; there is no in-flight work to wait for.
+            self._batch_in_flight = False
         return batch
 
     def _task_done(self) -> None:
@@ -780,6 +795,7 @@ class RequestQueue(threading.Thread):
                 self._current_batch = []
                 self._coalesced_batch = []
                 self._coalesced_index = 0
+                self._batch_in_flight = False
                 return
 
     def _create_buckets(self) -> None:
@@ -816,10 +832,18 @@ class RequestQueue(threading.Thread):
         :return: True if the queue became empty, False if the timeout was reached.
         """
         if not self.is_alive():
-            return self._persistqueue.qsize() == 0 and not self._current_batch
+            return (
+                self._persistqueue.qsize() == 0
+                and not self._current_batch
+                and not self._batch_in_flight
+            )
 
         start_time = monotonic()
-        while self._persistqueue.qsize() > 0 or self._current_batch:
+        while (
+            self._persistqueue.qsize() > 0
+            or self._current_batch
+            or self._batch_in_flight
+        ):
             if timeout is not None and monotonic() - start_time >= timeout:
                 return False
             if self.wait(0.1):
@@ -876,7 +900,14 @@ class RequestQueue(threading.Thread):
                     coalesced.append(request)
                     continue
                 if merged:
-                    merged_event = heartbeat_merge(merged[-1], event, parsed[1])
+                    try:
+                        merged_event = heartbeat_merge(merged[-1], event, parsed[1])
+                    except (TypeError, ValueError, OverflowError, AttributeError):
+                        # A payload Event() accepted can still be incompatible
+                        # with merge arithmetic (e.g. non-dict data, aware vs
+                        # naive timestamps). Treat it as non-mergeable instead
+                        # of letting it kill the queue thread.
+                        merged_event = None
                     if merged_event is not None:
                         merged[-1] = merged_event
                         continue

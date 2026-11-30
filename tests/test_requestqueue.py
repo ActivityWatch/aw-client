@@ -483,6 +483,67 @@ class RecordingClient(MockClient):
         return requests.Response()
 
 
+def test_get_next_batch_publishes_rows_before_finishing(tmp_path, monkeypatch):
+    """
+    wait_for_queue_empty() reads _current_batch and qsize() from another
+    thread. Rows popped from the queue must be visible through _current_batch
+    before the pop loop finishes; otherwise a waiter can observe qsize() == 0
+    with an empty _current_batch while a full batch sits only in a local
+    variable and conclude the queue was flushed.
+    """
+    client = RecordingClient()
+    rq = _fresh_queue(client, tmp_path)
+    for i in range(3):
+        rq.add_request("buckets/test/heartbeat?pulsetime=10", _heartbeat(i * 10))
+
+    real_get = rq._persistqueue.get
+    calls = {"n": 0}
+
+    def flaky_get(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("interrupt mid-batch")
+        return real_get(*args, **kwargs)
+
+    monkeypatch.setattr(rq._persistqueue, "get", flaky_get)
+
+    with pytest.raises(RuntimeError):
+        rq._get_next_batch()
+
+    # The batch is flagged in flight from before the first get(), so a
+    # concurrent waiter does not treat the pop gap as an empty queue.
+    assert rq._batch_in_flight is True
+    # The first popped row is already visible to a concurrent waiter.
+    assert len(rq._current_batch) == 1
+
+
+def test_dispatch_survives_heartbeat_merge_error(tmp_path, monkeypatch):
+    """A heartbeat_merge exception must not kill the queue thread.
+
+    Event() can accept a payload whose data/timestamp is still incompatible
+    with merge arithmetic. That must fall back to sending the event
+    separately, not abort coalescing and strand later heartbeats.
+    """
+    import aw_client.client as client_mod
+
+    client = RecordingClient()
+    rq = _fresh_queue(client, tmp_path)
+    rq.connected = True
+    rq.add_request("buckets/test/heartbeat?pulsetime=10", _heartbeat(0))
+    rq.add_request("buckets/test/heartbeat?pulsetime=10", _heartbeat(10))
+
+    def boom(*args, **kwargs):
+        raise TypeError("incompatible event data")
+
+    monkeypatch.setattr(client_mod, "heartbeat_merge", boom)
+
+    _drain(rq)
+
+    # Both heartbeats are delivered (unmerged) and the queue is drained.
+    assert client.post_calls == 2
+    assert rq._get_next() is None
+
+
 def test_dispatch_merges_consecutive_queued_heartbeats(tmp_path):
     """
     A long offline backlog of heartbeats for one bucket must collapse into a
