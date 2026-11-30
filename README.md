@@ -123,13 +123,19 @@ queued heartbeat timeouts retain the pending SQLite request for replay.
 `get_info`, `query`, `import_bucket`, `export_bucket` and `export_all` accept a
 keyword-only `timeout=` override, for example `client.export_all(timeout=120)`.
 `None` means use the client's policy, **not** disable timeouts. A long operation's
-override does not change the queue's policy. Other operations can use a larger
-client-wide policy.
+override does not change the queue's policy. Operations without an override
+(`get_events`, `get_eventcount`, `insert_events`, `delete_events`, `get_setting`,
+`set_setting`, non-queued `heartbeat`) use the client-wide policy, so raise it
+when they legitimately take longer than 10 seconds.
 
 `wait_for_start(timeout=10)` retries connection errors and timeouts until its
 startup budget expires. Each attempt uses at most half the remaining budget
-because Requests applies its timeout separately to connect and read. It does
-not start another request after the deadline.
+because Requests applies its timeout separately to connect and read. Once the
+budget is spent it makes at most one final probe, bounded by a 0.1-second floor
+(or the client-wide policy if smaller), so a server that came up during the last
+backoff interval is still detected. That final probe means the call can overrun
+its budget by up to one floor timeout for connect plus one for read (about 0.2
+seconds with the default floor), plus scheduling overhead.
 
 `disconnect()` stops and joins the worker; it does not drain the queue. Against
 an accepted-but-silent loopback peer, the in-flight request is limited by the
