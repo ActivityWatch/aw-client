@@ -524,8 +524,6 @@ def test_dispatch_survives_heartbeat_merge_error(tmp_path, monkeypatch):
     with merge arithmetic. That must fall back to sending the event
     separately, not abort coalescing and strand later heartbeats.
     """
-    import aw_client.client as client_mod
-
     client = RecordingClient()
     rq = _fresh_queue(client, tmp_path)
     rq.connected = True
@@ -535,7 +533,7 @@ def test_dispatch_survives_heartbeat_merge_error(tmp_path, monkeypatch):
     def boom(*args, **kwargs):
         raise TypeError("incompatible event data")
 
-    monkeypatch.setattr(client_mod, "heartbeat_merge", boom)
+    monkeypatch.setattr("aw_client.client.heartbeat_merge", boom)
 
     _drain(rq)
 
