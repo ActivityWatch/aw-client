@@ -254,9 +254,11 @@ def test_wait_for_start_raises_at_timeout(monkeypatch):
     client, clock, attempts = _client_with_server_starting_at(monkeypatch, 11)
     with pytest.raises(Exception, match="did not start in time"):
         client.wait_for_start(timeout=10)
-    # Never sleeps past the deadline or starts an HTTP attempt with no budget.
+    # Never sleeps past the deadline; the last probe runs at the deadline itself
+    # (aw-client#132) and is bounded by the 0.1 s floor.
     assert clock.now == pytest.approx(10)
-    assert 9 <= attempts[-1] < 10
+    assert attempts[-1] == pytest.approx(10, abs=1e-6)
+    assert attempts[-2] < 10
 
 
 def _http_error(status):
@@ -313,7 +315,13 @@ def test_wait_for_start_bounds_each_probe_by_the_time_left(monkeypatch):
 
     def fake_get_info(timeout=None):
         timeouts.append(timeout)
-        assert timeout is not None and timeout <= 10 - clock.now + 1e-9
+        remaining = 10 - clock.now
+        assert timeout is not None
+        if remaining > 0:
+            assert timeout <= remaining + 1e-9
+        else:
+            # Post-deadline probe is bounded by the 0.1 s floor (aw-client#132).
+            assert timeout == pytest.approx(0.1)
         clock.now += timeout  # the request hangs until its own timeout
         raise ReadTimeout("slow proxy")
 
