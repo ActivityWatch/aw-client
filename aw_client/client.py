@@ -583,13 +583,17 @@ class ActivityWatchClient:
         sleep_time = 0.1
         while True:
             remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise Exception(
-                    f"Server at {self.server_address} did not start in time"
-                ) from None
-            try:
+            # Always attempt a probe, even once the budget is spent: the final
+            # attempt is what detects a server that came up during the last
+            # backoff interval (aw-client#132). When the budget is exhausted the
+            # probe is bounded by a small floor instead of being skipped.
+            if remaining > 0:
                 # Requests applies the scalar separately to connect and read.
-                self.get_info(timeout=min(self.request_timeout, remaining / 2))
+                probe_timeout = min(self.request_timeout, remaining / 2)
+            else:
+                probe_timeout = min(self.request_timeout, 0.1)
+            try:
+                self.get_info(timeout=probe_timeout)
                 return
             except (
                 req.exceptions.ConnectionError,
@@ -603,9 +607,12 @@ class ActivityWatchClient:
                     if status not in (502, 503, 504):
                         raise
                 remaining = deadline - monotonic()
-                if remaining > 0:
-                    sleep(min(sleep_time, remaining))
-                    sleep_time = min(sleep_time * 2, 1.0)
+                if remaining <= 0:
+                    raise Exception(
+                        f"Server at {self.server_address} did not start in time"
+                    ) from None
+                sleep(min(sleep_time, remaining))
+                sleep_time = min(sleep_time * 2, 1.0)
 
     def _warn_queue_before_connect(self) -> None:
         if self._warned_queue_before_connect or self.request_queue.is_alive():
