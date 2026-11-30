@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import textwrap
 
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,20 @@ logger = logging.getLogger(__name__)
 
 class _Context:
     client: aw_client.ActivityWatchClient
+
+
+def _validate_request_timeout(
+    ctx: click.Context, param: click.Parameter, value: float
+) -> float:
+    """Reject non-finite/non-positive values at parse time, not in the client.
+
+    Click's FloatRange(min=0, min_open=True) accepts ``inf`` and ``nan``; the
+    client's _validate_timeout would then raise inside the group callback,
+    surfacing as an uncaught traceback instead of a usage error.
+    """
+    if not math.isfinite(value) or value <= 0:
+        raise click.BadParameter("must be a finite number greater than zero")
+    return value
 
 
 @click.group(
@@ -57,7 +72,8 @@ class _Context:
 @click.option(
     "--request-timeout",
     default=10.0,
-    type=click.FloatRange(min=0, min_open=True),
+    type=float,
+    callback=_validate_request_timeout,
     show_default=True,
     help="HTTP connect/read inactivity timeout in seconds; increase for long operations.",
 )

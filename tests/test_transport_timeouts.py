@@ -281,3 +281,17 @@ def test_cli_long_operation_policy(monkeypatch):
     result = CliRunner().invoke(main, ["--request-timeout", "120", "buckets"])
     assert result.exit_code == 0, result.output
     assert policies == [120]
+
+
+def test_cli_rejects_non_finite_request_timeout(monkeypatch):
+    from click.testing import CliRunner
+    from aw_client.cli import main
+
+    def _fail(**kwargs):  # pragma: no cover - must never be reached
+        raise AssertionError("client should not be constructed")
+
+    monkeypatch.setattr("aw_client.ActivityWatchClient", _fail)
+    for bad in ("inf", "nan", "0", "-1"):
+        result = CliRunner().invoke(main, ["--request-timeout", bad, "buckets"])
+        assert result.exit_code == 2, (bad, result.output)
+        assert "must be a finite number greater than zero" in result.output
