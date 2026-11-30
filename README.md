@@ -126,9 +126,11 @@ custom port, `baseurl` or named profile server) adopts the old backlog once, by
 renaming the directory to its own queue; nothing is copied, so the backlog is
 never replayed to two servers, and later starts reuse it. The old queue records
 no destination, so adoption goes to whichever non-default server starts first,
-which matches where a shared queue would have been drained before. If the rename
-fails (for example a permissions error) a warning is logged and the backlog
-stays in the old directory. An explicit `RequestQueue(..., persistqueue_path=...)`
+which matches where a shared queue would have been drained before. Adoption and
+the default client's ownership marker are serialized by a lock file, so a live
+queue is never renamed out from under an open connection. If the rename fails
+(for example a permissions error) a warning is logged and the backlog stays in
+the old directory. An explicit `RequestQueue(..., persistqueue_path=...)`
 remains caller-owned, including responsibility for destination isolation.
 
 Do not run an old client release against the same queue directories while

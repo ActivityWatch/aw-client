@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import warnings
 from collections import deque, namedtuple
+from contextlib import contextmanager
 from datetime import datetime
 from time import monotonic, sleep
 from typing import (
@@ -22,6 +23,11 @@ from typing import (
     Union,
 )
 from urllib.parse import urlsplit
+
+try:  # POSIX advisory locking; absent on Windows.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 import persistqueue
 import requests as req
@@ -96,6 +102,31 @@ def _default_owned_marker(legacy_path: str) -> str:
     return legacy_path + ".default-owned"
 
 
+@contextmanager
+def _legacy_queue_lock(legacy_path: str):
+    """Serialize adoption against the default client's ownership claim.
+
+    Without this, claiming the marker and adopting the directory are a
+    check-then-act race: a non-default client could pass the marker check just
+    before the default client creates the marker and opens the queue, then
+    rename a live SQLite directory out from under that open connection.
+    Advisory ``flock`` is POSIX-only; on Windows both sides still write the
+    marker before opening, which leaves only a microsecond-wide window.
+    """
+    if fcntl is None:
+        yield
+        return
+    fd = os.open(legacy_path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _adopt_legacy_queue(legacy_path: str, destination_path: str) -> None:
     """Hand an unbound pre-upgrade queue to the first non-default destination.
 
@@ -108,14 +139,20 @@ def _adopt_legacy_queue(legacy_path: str, destination_path: str) -> None:
     Once the default destination has opened the legacy path it is that
     destination's live queue, not a pre-upgrade backlog, and it is marked as
     such: never adopt a marked queue, or its pending local heartbeats would
-    be sent to another server.
+    be sent to another server. The check and rename run under the same lock the
+    default client takes while marking, so a live queue is never renamed.
     """
-    if (
-        not os.path.isdir(legacy_path)
-        or os.path.exists(destination_path)
-        or os.path.exists(_default_owned_marker(legacy_path))
-    ):
-        return
+    with _legacy_queue_lock(legacy_path):
+        if (
+            not os.path.isdir(legacy_path)
+            or os.path.exists(destination_path)
+            or os.path.exists(_default_owned_marker(legacy_path))
+        ):
+            return
+        _rename_legacy_queue(legacy_path, destination_path)
+
+
+def _rename_legacy_queue(legacy_path: str, destination_path: str) -> None:
     try:
         os.rename(legacy_path, destination_path)
     except OSError as e:
@@ -711,11 +748,13 @@ class RequestQueue(threading.Thread):
                 # The sole compatibility owner of an unbound legacy backlog.
                 # Keep its path (no move/open-file race with old clients).
                 persistqueue_path = legacy_path
-                # Mark it before opening it, so a later non-default client
-                # never adopts this live queue (see _adopt_legacy_queue).
+                # Mark it before opening it, under the adoption lock, so a
+                # non-default client can never rename this live queue (see
+                # _adopt_legacy_queue).
                 try:
-                    with open(_default_owned_marker(legacy_path), "a"):
-                        pass
+                    with _legacy_queue_lock(legacy_path):
+                        with open(_default_owned_marker(legacy_path), "a"):
+                            pass
                 except OSError as e:
                     logger.warning(
                         "Could not mark legacy queue %s as owned by the default "
