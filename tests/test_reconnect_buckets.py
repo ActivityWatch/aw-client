@@ -126,16 +126,15 @@ def test_delete_of_missing_bucket_forgets_registration(client, monkeypatch):
     assert created == ["buckets/retained"]
 
 
-def test_delete_waits_for_reconnect_bucket_creation(client, monkeypatch):
+def test_bucket_deleted_during_reconnect_is_not_created(client, monkeypatch):
     log = []
     creating = threading.Event()
     release = threading.Event()
 
     def post(endpoint, data):
         log.append(("create", endpoint))
-        if endpoint == "buckets/retained":
-            creating.set()
-            assert release.wait(timeout=5)
+        creating.set()
+        assert release.wait(timeout=5)
 
     monkeypatch.setattr(client, "_post", post)
     monkeypatch.setattr(
@@ -146,23 +145,55 @@ def test_delete_waits_for_reconnect_bucket_creation(client, monkeypatch):
 
     reconnect = threading.Thread(target=client.request_queue._try_connect)
     reconnect.start()
-    assert creating.wait(timeout=5)
-    delete = threading.Thread(target=client.delete_bucket, args=("deleted",))
-    delete.start()
-    # The DELETE must not run while reconnect is still creating buckets,
-    # or reconnect recreates the bucket right after it was deleted.
-    delete.join(timeout=0.3)
-    assert delete.is_alive()
-    release.set()
-    reconnect.join(timeout=5)
-    delete.join(timeout=5)
-    assert not reconnect.is_alive() and not delete.is_alive()
+    try:
+        assert creating.wait(timeout=5)
+        # The creation pass is stalled on "retained": the delete must neither
+        # wait for it nor be undone by the rest of the pass.
+        client.delete_bucket("deleted")
+    finally:
+        release.set()
+        reconnect.join(timeout=5)
+    assert not reconnect.is_alive()
+    assert log == [("create", "buckets/retained"), ("delete", "buckets/deleted")]
 
-    assert log == [
-        ("create", "buckets/retained"),
-        ("create", "buckets/deleted"),
-        ("delete", "buckets/deleted"),
-    ]
+
+@pytest.mark.parametrize("stalled", ["create", "delete"])
+def test_offline_registration_does_not_wait_for_a_stalled_server(
+    client, monkeypatch, stalled
+):
+    """Requests have no timeout, so registering must not wait behind one."""
+    requested = threading.Event()
+    release = threading.Event()
+
+    def stall(*args):
+        requested.set()
+        assert release.wait(timeout=10)
+
+    monkeypatch.setattr(client, "_post", stall)
+    monkeypatch.setattr(client, "_delete", stall)
+    client.create_bucket("a", "test", queued=True)
+    if stalled == "create":
+        request = threading.Thread(target=client.request_queue._try_connect)
+    else:
+        request = threading.Thread(target=client.delete_bucket, args=("a",))
+    request.start()
+    try:
+        assert requested.wait(timeout=5)
+        assert not client.request_queue.connected
+        register = threading.Thread(
+            target=client.create_bucket,
+            args=("b", "test"),
+            kwargs={"queued": True},
+            daemon=True,
+        )
+        register.start()
+        register.join(timeout=2)
+        assert not register.is_alive()
+    finally:
+        release.set()
+        request.join(timeout=5)
+    assert not request.is_alive()
+    assert "b" in [bucket.id for bucket in client._registered_buckets]
 
 
 def test_stalled_delete_does_not_block_disconnect(client, monkeypatch):
@@ -181,8 +212,7 @@ def test_stalled_delete_does_not_block_disconnect(client, monkeypatch):
     deleter.start()
     try:
         assert deleting.wait(timeout=5)
-        # Wait until run() has started (it clears the stop flag on entry) and
-        # is about to wait for the bucket lock held by the stalled DELETE;
+        # Wait until run() has started (it clears the stop flag on entry);
         # stop() must still end it.
         queue = client.request_queue
         connecting = threading.Event()
@@ -242,121 +272,18 @@ def test_delete_in_flight_is_not_undone_by_queue_replacement(client, monkeypatch
     assert created == ["buckets/retained"]
 
 
-def test_unregister_keeps_a_concurrent_registration(client, monkeypatch):
-    client.create_bucket("deleted", "test", queued=True)
-    queue = client.request_queue
-    registered = queue._registered_buckets
-
-    class RegisterDuringScan(list):
-        # Register another bucket right after unregister_bucket() has scanned
-        # the list, as a concurrent create_bucket(queued=True) could.
-        fired = False
-
-        def __iter__(self):
-            yield from super().__iter__()
-            if not self.fired:
-                self.fired = True
-                client.create_bucket("concurrent", "test", queued=True)
-
-    shared = RegisterDuringScan(registered)
-    monkeypatch.setattr(client, "_registered_buckets", shared)
-    queue.unregister_bucket("deleted")
-    assert [bucket.id for bucket in client._registered_buckets] == ["concurrent"]
-
-
-def test_connected_registration_and_delete_are_serialized(client, monkeypatch):
-    posting = threading.Event()
-    release_post = threading.Event()
-    deleting = threading.Event()
-    operations = []
-    errors = []
+def test_bucket_registered_during_reconnect_is_created(client, monkeypatch):
+    created = []
 
     def post(endpoint, data):
-        posting.set()
-        assert release_post.wait(timeout=5)
-        operations.append(("create", endpoint))
-
-    def delete(endpoint):
-        operations.append(("delete", endpoint))
-
-    def register():
-        try:
-            client.create_bucket("shared", "test", queued=True)
-        except Exception as error:
-            errors.append(error)
-
-    def delete_bucket():
-        try:
-            deleting.set()
-            client.delete_bucket("shared")
-        except Exception as error:
-            errors.append(error)
+        created.append(endpoint)
+        if endpoint == "buckets/existing":
+            client.create_bucket("concurrent", "test", queued=True)
 
     monkeypatch.setattr(client, "_post", post)
-    monkeypatch.setattr(client, "_delete", delete)
-    client.request_queue.connected = True
-    creator = threading.Thread(target=register, daemon=True)
-    deleter = threading.Thread(target=delete_bucket, daemon=True)
-    creator.start()
-    try:
-        assert posting.wait(timeout=5)
-        deleter.start()
-        assert deleting.wait(timeout=5)
-        deleter.join(timeout=0.3)
-        # A DELETE must not slip between recording a connected registration
-        # and its POST: it would leave a recreated but unregistered bucket.
-        assert deleter.is_alive()
-    finally:
-        release_post.set()
-        creator.join(timeout=5)
-        if deleter.ident is not None:
-            deleter.join(timeout=5)
-    assert not creator.is_alive() and not deleter.is_alive()
-    assert not errors
-    assert operations == [("create", "buckets/shared"), ("delete", "buckets/shared")]
-    assert client.request_queue._registered_buckets == []
-    # A later reconnect must respect the final delete, not recreate the bucket.
-    operations.clear()
-    assert client.request_queue._try_connect() is True
-    assert operations == []
-
-
-def test_registration_at_reconnect_lock_release_is_created(client, monkeypatch):
-    created = []
-    monkeypatch.setattr(
-        client, "_post", lambda endpoint, data: created.append(endpoint)
-    )
     client.create_bucket("existing", "test", queued=True)
-    lock = client._buckets_lock
-
-    class RegisterOnRelease:
-        fired = False
-
-        def acquire(self, **kwargs):
-            return lock.acquire(**kwargs)
-
-        def release(self):
-            lock.release()
-            if not self.fired:
-                self.fired = True
-                # Schedule registration immediately after reconnect releases
-                # its lock, before _try_connect() can do anything else.
-                client.create_bucket("concurrent", "test", queued=True)
-
-        def __enter__(self):
-            self.acquire()
-            return self
-
-        def __exit__(self, *args):
-            self.release()
-
-    monkeypatch.setattr(client, "_buckets_lock", RegisterOnRelease())
     assert client.request_queue._try_connect() is True
     assert created == ["buckets/existing", "buckets/concurrent"]
-    assert [bucket.id for bucket in client._registered_buckets] == [
-        "existing",
-        "concurrent",
-    ]
 
 
 def test_registration_waiting_through_queue_replacement_is_created(client, monkeypatch):

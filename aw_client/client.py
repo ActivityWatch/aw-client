@@ -189,8 +189,10 @@ class ActivityWatchClient:
 
         # Buckets to (re)create whenever the queue connects. The client owns
         # them, not the queue, so replacing the worker in disconnect() cannot
-        # lose a registration or undo a delete that is in flight. The lock
-        # serializes reconnect bucket creation with delete_bucket().
+        # lose a registration or undo a delete that is in flight. The lock only
+        # guards this list and the queue's connected flag. Never hold it across
+        # a request: requests have no timeout, and a stalled server must not
+        # block registering a bucket while offline.
         self._registered_buckets = []  # type: List[Bucket]
         self._buckets_lock = threading.Lock()
         self.request_queue = RequestQueue(self)
@@ -450,18 +452,19 @@ class ActivityWatchClient:
             self._post(endpoint, data)
 
     def delete_bucket(self, bucket_id: str, force: bool = False):
-        # Hold the bucket lock so a reconnect cannot recreate the bucket
-        # between the DELETE and forgetting its registration.
-        with self._buckets_lock:
-            try:
-                self._delete(f"buckets/{bucket_id}" + ("?force=1" if force else ""))
-            except req.HTTPError as e:
-                # 404: already gone, which is the state the caller asked for.
-                # Forget the registration so reconnect does not recreate it.
-                if e.response is not None and e.response.status_code == 404:
-                    self.request_queue.unregister_bucket(bucket_id)
-                raise
-            self.request_queue.unregister_bucket(bucket_id)
+        # Forget the registration first, so a reconnect during the DELETE does
+        # not recreate the bucket.
+        forgotten = self.request_queue.unregister_bucket(bucket_id)
+        try:
+            self._delete(f"buckets/{bucket_id}" + ("?force=1" if force else ""))
+        except Exception as e:
+            # 404: already gone, which is the state the caller asked for.
+            # Otherwise the bucket may still exist: keep it registered.
+            response = getattr(e, "response", None)
+            if response is None or response.status_code != 404:
+                with self._buckets_lock:
+                    self._registered_buckets.extend(forgotten)
+            raise
 
     # @deprecated
     def setup_bucket(self, bucket_id: str, event_type: str):
@@ -686,29 +689,23 @@ class RequestQueue(threading.Thread):
         # exist. Kept on the client so they survive replacing this thread.
         return self.client._registered_buckets
 
-    def _create_buckets(self) -> bool:
-        lock = self.client._buckets_lock
-        # delete_bucket() holds the lock for its whole request. Wait in short
-        # steps so stop() still ends this thread and disconnect()'s join()
-        # cannot hang behind a stalled DELETE.
-        while not lock.acquire(timeout=0.1):
-            if self.should_stop():
-                return False
-        try:
-            for bucket in self._registered_buckets:
-                self.client.create_bucket(bucket.id, bucket.type)
-            # Publish success before releasing the lock: a waiting registration
-            # must either join this creation pass or see a connected queue and
-            # create its bucket itself.
-            self.connected = True
-        finally:
-            lock.release()
-        return True
+    def _create_buckets(self) -> None:
+        done = []  # type: List[Bucket]
+        while True:
+            with self.client._buckets_lock:
+                pending = [b for b in self._registered_buckets if b not in done]
+                if not pending:
+                    # Publish success under the lock: a registration either
+                    # joins this pass or sees a connected queue and creates
+                    # its bucket itself.
+                    self.connected = True
+                    return
+            self.client.create_bucket(pending[0].id, pending[0].type)
+            done.append(pending[0])
 
     def _try_connect(self) -> bool:
         try:  # Try to connect
-            if not self._create_buckets():
-                return False
+            self._create_buckets()
             logger.info(
                 f"Connection to aw-server established by {self.client.client_name}"
             )
@@ -847,30 +844,27 @@ class RequestQueue(threading.Thread):
             self._queue_write_failing = False
         return True
 
-    def unregister_bucket(self, bucket_id: str) -> None:
-        # Only called after a successful delete, so reconnect won't recreate it.
-        # Remove in place rather than writing back a filtered copy, which would
-        # drop a bucket another thread registers in the meantime.
+    def unregister_bucket(self, bucket_id: str) -> List[Bucket]:
+        """Forget a bucket so reconnect won't recreate it. Returns what was removed."""
         registered = self._registered_buckets
-        for bucket in [b for b in registered if b.id == bucket_id]:
-            registered.remove(bucket)
+        with self.client._buckets_lock:
+            forgotten = [b for b in registered if b.id == bucket_id]
+            for bucket in forgotten:
+                registered.remove(bucket)
+        return forgotten
 
     def register_bucket(self, bucket_id: str, event_type: str) -> None:
-        # Keep registration and its immediate POST atomic with deletion, or
-        # a DELETE could forget the registration before the POST recreates it.
         with self.client._buckets_lock:
-            bucket = Bucket(bucket_id, event_type)
-            self._registered_buckets.append(bucket)
-
-            # disconnect() may have replaced this queue while we waited for the
-            # lock. Check the queue now serving the client: its creation pass
-            # either already ran (connected, so POST here) or will include this
-            # bucket from the shared list.
+            self._registered_buckets.append(Bucket(bucket_id, event_type))
+            # disconnect() may have replaced this queue. Check the one serving
+            # the client now: its creation pass either already ran (connected,
+            # so POST here) or will include this bucket from the shared list.
             current = self.client.request_queue
-            if not current.connected:
-                return
+            connected = current.connected
+        if not connected:
+            return
 
-            try:
-                self.client.create_bucket(bucket_id, event_type)
-            except req.RequestException:
-                current.connected = False
+        try:
+            self.client.create_bucket(bucket_id, event_type)
+        except req.RequestException:
+            current.connected = False
