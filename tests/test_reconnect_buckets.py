@@ -334,3 +334,79 @@ def test_registration_waiting_through_queue_replacement_is_created(client, monke
     assert not registration.is_alive()
 
     assert created == ["buckets/late"]
+
+
+def test_bucket_recreated_during_reconnect_is_created_again(client, monkeypatch):
+    created = []
+    creating_b = threading.Event()
+    release = threading.Event()
+
+    def post(endpoint, data):
+        created.append(endpoint)
+        if endpoint == "buckets/b":
+            creating_b.set()
+            assert release.wait(timeout=5)
+
+    monkeypatch.setattr(client, "_post", post)
+    monkeypatch.setattr(client, "_delete", lambda endpoint: None)
+    client.create_bucket("a", "test", queued=True)
+    client.create_bucket("b", "test", queued=True)
+
+    reconnect = threading.Thread(target=client.request_queue._try_connect)
+    reconnect.start()
+    try:
+        assert creating_b.wait(timeout=5)
+        # "a" is created and the pass is stalled on "b". Delete and register "a"
+        # again with the same type: the new registration equals the old one but
+        # was never created, and the queue is not connected yet, so nothing else
+        # will POST it.
+        client.delete_bucket("a")
+        client.create_bucket("a", "test", queued=True)
+    finally:
+        release.set()
+        reconnect.join(timeout=5)
+    assert not reconnect.is_alive()
+    assert created == ["buckets/a", "buckets/b", "buckets/a"]
+
+
+def test_failed_delete_after_reconnect_recreates_the_bucket(client, monkeypatch):
+    created = []
+    deleting = threading.Event()
+    release = threading.Event()
+
+    def delete(endpoint):
+        deleting.set()
+        assert release.wait(timeout=5)
+        raise requests.HTTPError("delete failed")
+
+    monkeypatch.setattr(
+        client, "_post", lambda endpoint, data: created.append(endpoint)
+    )
+    monkeypatch.setattr(client, "_delete", delete)
+    client.create_bucket("a", "test", queued=True)
+
+    errors = []
+
+    def delete_a():
+        try:
+            client.delete_bucket("a")
+        except requests.HTTPError as e:
+            errors.append(e)
+
+    deleter = threading.Thread(target=delete_a)
+    deleter.start()
+    try:
+        assert deleting.wait(timeout=5)
+        # The DELETE is pending, so "a" is not registered: this pass has nothing
+        # to create and the queue becomes connected.
+        assert client.request_queue._try_connect() is True
+        assert created == []
+    finally:
+        release.set()
+        deleter.join(timeout=5)
+    assert not deleter.is_alive()
+    assert len(errors) == 1
+    # The bucket may still exist, but it was never created by this client: the
+    # restored registration must be created now, not on a reconnect that never
+    # comes.
+    assert created == ["buckets/a"]

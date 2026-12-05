@@ -462,8 +462,11 @@ class ActivityWatchClient:
             # Otherwise the bucket may still exist: keep it registered.
             response = getattr(e, "response", None)
             if response is None or response.status_code != 404:
-                with self._buckets_lock:
-                    self._registered_buckets.extend(forgotten)
+                # Register again rather than put the entries back: a reconnect
+                # that finished meanwhile skipped them, and only registering
+                # creates the bucket when the queue is already connected.
+                for bucket in forgotten:
+                    self.request_queue.register_bucket(bucket.id, bucket.type)
             raise
 
     # @deprecated
@@ -693,7 +696,11 @@ class RequestQueue(threading.Thread):
         done = []  # type: List[Bucket]
         while True:
             with self.client._buckets_lock:
-                pending = [b for b in self._registered_buckets if b not in done]
+                # Compare by identity: a bucket deleted and registered again
+                # equals its old entry but has not been created yet.
+                pending = [
+                    b for b in self._registered_buckets if not any(b is d for d in done)
+                ]
                 if not pending:
                     # Publish success under the lock: a registration either
                     # joins this pass or sees a connected queue and creates
