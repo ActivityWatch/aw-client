@@ -3,7 +3,9 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
+import re
 import socket
 import sqlite3
 import threading
@@ -18,6 +20,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Set,  # noqa: F401 - used by the type comment in _requeue_undispatched
     Tuple,
     Union,
 )
@@ -618,6 +621,43 @@ def _retry_delay(response: req.Response) -> float:
     return max(RETRY_DELAY_DEFAULT, min(delay, RETRY_DELAY_MAX))
 
 
+# Matches the endpoint the queue stores heartbeats under, capturing the bucket
+# id and the pulsetime needed to merge consecutive queued heartbeats.
+_HEARTBEAT_ENDPOINT_RE = re.compile(
+    r"^buckets/(?P<bucket_id>.+)/heartbeat\?pulsetime=(?P<pulsetime>[^&]*)$"
+)
+
+
+def _parse_heartbeat_endpoint(endpoint: str) -> Optional[Tuple[str, float]]:
+    """Return (bucket_id, pulsetime) for a queued heartbeat endpoint, else None.
+
+    A malformed pulsetime must not raise: it just falls back to sending the
+    request verbatim, so one poisoned endpoint cannot wedge the queue.
+    """
+    match = _HEARTBEAT_ENDPOINT_RE.match(endpoint)
+    if match is None:
+        return None
+    try:
+        pulsetime = float(match.group("pulsetime"))
+    except (ValueError, OverflowError):
+        # float() raises OverflowError (not ValueError) for out-of-range
+        # decimal strings like "1e999"; both must fall back, not raise.
+        return None
+    if not math.isfinite(pulsetime) or pulsetime < 0:
+        return None
+    return match.group("bucket_id"), pulsetime
+
+
+def _try_event(data: Any) -> Optional[Event]:
+    """Parse a queued payload as an Event, or None if it is not one."""
+    if not isinstance(data, dict):
+        return None
+    try:
+        return Event(**data)
+    except (TypeError, ValueError, OverflowError, AttributeError):
+        return None
+
+
 class RequestQueue(threading.Thread):
     """Used to asynchronously send heartbeats.
 
@@ -632,6 +672,10 @@ class RequestQueue(threading.Thread):
     # requests are kept in the queue and retried (dropped on anything else).
     # 503 in particular is sent by aw-server when the heartbeat lock times out.
     RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
+
+    # How many queued requests to pop at once, so consecutive heartbeats for
+    # the same bucket can be merged before dispatch.
+    BATCH_SIZE = 1000
 
     def __init__(
         self,
@@ -673,18 +717,84 @@ class RequestQueue(threading.Thread):
         self._persistqueue = persistqueue.FIFOSQLiteQueue(
             persistqueue_path, multithreading=True, auto_commit=False
         )
-        self._current = None  # type: Optional[QueuedRequest]
+        # The requests popped from the queue but not yet acknowledged. Held
+        # across dispatches so a transient error retries them instead of
+        # dropping them. A single task_done() deletes every row <= the cursor,
+        # i.e. the whole batch, so no per-item bookkeeping is needed.
+        self._current_batch = []  # type: List[QueuedRequest]
+        # The persistqueue rowid of each row in `_current_batch`, in the same
+        # order. Kept so a graceful stop can delete exactly the rows that were
+        # delivered and leave the rest on disk in their original position
+        # (see `_requeue_undispatched`).
+        self._current_batch_pqids = []  # type: List[int]
+        # `_current_batch` after coalescing, plus how many of those have been
+        # handled. Dispatching one coalesced request per call means a transient
+        # error retries only the failed request - never replays ones that
+        # already reached the server - and lets the run loop observe stop().
+        self._coalesced_batch = []  # type: List[QueuedRequest]
+        # For each coalesced request, the original queued requests it was
+        # built from (one for a verbatim send, several for a merge). Used to
+        # split a merged request back into its originals if the server rejects
+        # it, and to tell which popped rows were delivered on a graceful stop.
+        self._coalesced_sources = []  # type: List[List[QueuedRequest]]
+        self._coalesced_index = 0
+        # True while a batch is being popped (rows removed from the SQLite
+        # queue) but not yet acknowledged. wait_for_queue_empty() must treat
+        # this as "not empty" even before the first row lands in
+        # _current_batch: get() removes a row before it is appended.
+        self._batch_in_flight = False
         self._queue_write_failing = False
 
     def _get_next(self) -> Optional[QueuedRequest]:
-        # self._current will always hold the next not-yet-sent event,
-        # until self._task_done() is called.
-        if not self._current:
+        # Returns the head of the in-flight batch, otherwise pops a single
+        # request. Used by tests/callers that only need one item.
+        if not self._current_batch:
             try:
-                self._current = self._persistqueue.get(block=False)
+                entry = self._persistqueue.get(block=False, raw=True)
             except persistqueue.exceptions.Empty:
                 return None
-        return self._current
+            self._current_batch = [entry["data"]]
+            self._current_batch_pqids = [entry["pqid"]]
+        return self._current_batch[0]
+
+    def _get_next_batch(self) -> List[QueuedRequest]:
+        # Pop up to BATCH_SIZE requests in one go so consecutive heartbeats
+        # for the same bucket can be merged before dispatch. The in-memory
+        # batch is only acknowledged (deleted) by _task_done(), so a crash
+        # mid-batch leaves every popped request on disk for the next run.
+        if self._current_batch:
+            return self._current_batch
+        # Mark a batch in flight and publish the list before popping so a
+        # concurrent wait_for_queue_empty() never sees qsize() == 0 with an
+        # empty _current_batch while rows sit only in a local variable.
+        # get() removes a row before append() adds it, so the flag (not just
+        # the list) is what closes the gap. Appends land in the same list
+        # object _current_batch references.
+        batch = []  # type: List[QueuedRequest]
+        batch_pqids = []  # type: List[int]
+        self._current_batch = batch
+        self._current_batch_pqids = batch_pqids
+        self._batch_in_flight = True
+        try:
+            while len(batch) < self.BATCH_SIZE:
+                try:
+                    entry = self._persistqueue.get(block=False, raw=True)
+                except persistqueue.exceptions.Empty:
+                    break
+                batch.append(entry["data"])
+                batch_pqids.append(entry["pqid"])
+        except BaseException:
+            # A non-Empty error (e.g. a SQLite failure) would otherwise leave
+            # the flag set forever and hang wait_for_queue_empty(). Keep it
+            # set only if rows were already popped: those stay in
+            # _current_batch and must still be drained, but an error before
+            # the first pop leaves nothing in flight.
+            self._batch_in_flight = bool(batch)
+            raise
+        if not batch:
+            # Nothing was popped; there is no in-flight work to wait for.
+            self._batch_in_flight = False
+        return batch
 
     def _task_done(self) -> None:
         # Delivery is finished: retry only the local ack, independently of the
@@ -710,8 +820,78 @@ class RequestQueue(threading.Thread):
             else:
                 if failing:
                     logger.info("Marking queued request done succeeded again")
-                self._current = None
+                self._current_batch = []
+                self._current_batch_pqids = []
+                self._coalesced_batch = []
+                self._coalesced_sources = []
+                self._coalesced_index = 0
+                self._batch_in_flight = False
                 return
+
+    def _requeue_undispatched(self) -> None:
+        """Leave undelivered rows on disk, delete the delivered ones.
+
+        Popped rows are only deleted when acknowledged. On a graceful stop the
+        delivered rows must be deleted while the undelivered ones stay exactly
+        where they are, in their original position: re-putting them at the
+        tail (``put`` assigns a fresh, higher key) would move them behind
+        heartbeats queued while the batch was in flight - and behind the
+        unpopped rest of a large backlog - breaking each bucket's order across
+        a restart and turning them into duplicate events on the server.
+
+        Deleting only the delivered rowids and rewinding the cursor to the
+        first undelivered row keeps at-least-once delivery, preserves order,
+        and never replays anything the server already accepted.
+        """
+        if not self._current_batch:
+            return
+
+        pqid_by_objid = {
+            id(request): pqid
+            for request, pqid in zip(self._current_batch, self._current_batch_pqids)
+        }
+        delivered_pqids = set()  # type: Set[int]
+        for index in range(min(self._coalesced_index, len(self._coalesced_batch))):
+            for original in self._coalesced_sources[index]:
+                pqid = pqid_by_objid.get(id(original))
+                if pqid is not None:
+                    delivered_pqids.add(pqid)
+
+        undelivered_pqids = [
+            pqid for pqid in pqid_by_objid.values() if pqid not in delivered_pqids
+        ]
+        if not undelivered_pqids:
+            # Everything popped was delivered (or dropped): acknowledge the
+            # whole batch as usual.
+            self._task_done()
+            return
+
+        try:
+            # Delete only the delivered rows; the undelivered ones remain on
+            # disk untouched, in their original order.
+            for pqid in delivered_pqids:
+                self._persistqueue._delete(pqid, op="=")
+        except (OSError, sqlite3.OperationalError):
+            # Keep the batch unacknowledged so the next run resends it. That
+            # replays the delivered prefix, which is the pre-existing
+            # at-least-once behaviour - preferable to losing events.
+            logger.exception(
+                "Failed to acknowledge delivered requests, they will be resent"
+            )
+            return
+
+        # Rewind the cursor below the earliest undelivered row so the next
+        # get() re-reads it, and put the still-queued rows back on the size
+        # counter (each pop decremented it; we are not deleting these).
+        self._persistqueue.cursor = min(undelivered_pqids) - 1
+        self._persistqueue.total += len(undelivered_pqids)
+
+        self._current_batch = []
+        self._current_batch_pqids = []
+        self._coalesced_batch = []
+        self._coalesced_sources = []
+        self._coalesced_index = 0
+        self._batch_in_flight = False
 
     def _create_buckets(self) -> None:
         for bucket in self._registered_buckets:
@@ -747,10 +927,18 @@ class RequestQueue(threading.Thread):
         :return: True if the queue became empty, False if the timeout was reached.
         """
         if not self.is_alive():
-            return self._persistqueue.qsize() == 0 and self._current is None
+            return (
+                self._persistqueue.qsize() == 0
+                and not self._current_batch
+                and not self._batch_in_flight
+            )
 
         start_time = monotonic()
-        while self._persistqueue.qsize() > 0 or self._current is not None:
+        while (
+            self._persistqueue.qsize() > 0
+            or self._current_batch
+            or self._batch_in_flight
+        ):
             if timeout is not None and monotonic() - start_time >= timeout:
                 return False
             if self.wait(0.1):
@@ -758,20 +946,115 @@ class RequestQueue(threading.Thread):
                 return False
         return True
 
+    def _coalesce(self, batch: List[QueuedRequest]) -> List[QueuedRequest]:
+        """Merge consecutive queued heartbeats for the same bucket.
+
+        When the server is unreachable the queue accumulates one heartbeat per
+        commit interval. Consecutive heartbeats for a bucket usually carry
+        identical data, so aw_transform.heartbeat_merge collapses them into a
+        handful of long events. Sending the merged events to the heartbeat
+        endpoint produces the same server-side result with far fewer requests.
+
+        Requests are grouped by bucket, not by full endpoint: grouping by
+        endpoint would reorder a bucket's heartbeats when their pulsetimes
+        differ. Within a bucket only a contiguous run sharing one endpoint is
+        merged, so the order of a bucket's requests is preserved exactly.
+        """
+        groups = {}  # type: Dict[str, List[QueuedRequest]]
+        for request in batch:
+            # Bucket identity does not depend on whether pulsetime is valid:
+            # an unmergeable request must still interrupt that bucket's run.
+            match = _HEARTBEAT_ENDPOINT_RE.match(request.endpoint)
+            key = match.group("bucket_id") if match is not None else request.endpoint
+            groups.setdefault(key, []).append(request)
+
+        coalesced = []  # type: List[QueuedRequest]
+        sources = []  # type: List[List[QueuedRequest]]
+
+        def flush(
+            endpoint: Optional[str],
+            merged: List[Event],
+            merged_sources: List[List[QueuedRequest]],
+        ) -> None:
+            for event, merged_from in zip(merged, merged_sources):
+                coalesced.append(QueuedRequest(endpoint, event.to_json_dict()))
+                # Always track the originals: a merge needs them to split on a
+                # permanent error, and a graceful stop needs them to tell which
+                # popped rows were delivered.
+                sources.append(merged_from)
+
+        for requests in groups.values():
+            merged = []  # type: List[Event]
+            merged_sources = []  # type: List[List[QueuedRequest]]
+            merged_endpoint = None  # type: Optional[str]
+            for request in requests:
+                parsed = _parse_heartbeat_endpoint(request.endpoint)
+                event = _try_event(request.data) if parsed is not None else None
+                if (
+                    parsed is None
+                    or event is None
+                    or request.endpoint != merged_endpoint
+                ):
+                    # Unknown endpoint shape, non-event payload, or a new
+                    # endpoint: close the current run and start a new one.
+                    flush(merged_endpoint, merged, merged_sources)
+                    merged = []
+                    merged_sources = []
+                    merged_endpoint = None
+                if parsed is None or event is None:
+                    coalesced.append(request)
+                    sources.append([request])
+                    continue
+                if merged:
+                    try:
+                        merged_event = heartbeat_merge(merged[-1], event, parsed[1])
+                    except (TypeError, ValueError, OverflowError, AttributeError):
+                        # A payload Event() accepted can still be incompatible
+                        # with merge arithmetic (e.g. non-dict data, aware vs
+                        # naive timestamps). Treat it as non-mergeable instead
+                        # of letting it kill the queue thread.
+                        merged_event = None
+                    if merged_event is not None:
+                        merged[-1] = merged_event
+                        merged_sources[-1].append(request)
+                        continue
+                    # Not mergeable: close the run before starting a new one.
+                    flush(merged_endpoint, merged, merged_sources)
+                    merged = []
+                    merged_sources = []
+                merged.append(event)
+                merged_sources.append([request])
+                merged_endpoint = request.endpoint
+            flush(merged_endpoint, merged, merged_sources)
+        self._coalesced_sources = sources
+        return coalesced
+
     def _dispatch_request(self) -> None:
-        request = self._get_next()
-        if not request:
+        batch = self._get_next_batch()
+        if not batch:
             self.wait(0.2)  # seconds to wait before re-polling the empty queue
             return
 
+        if not self._coalesced_batch:
+            self._coalesced_batch = self._coalesce(batch)
+            if not self._coalesced_batch:
+                self._task_done()
+                return
+
+        # Dispatch one coalesced request per call: a transient error then
+        # retries only the failed request (never replays ones that already
+        # reached the server), and the run loop can observe stop() between
+        # requests instead of blocking on a long batch.
+        request = self._coalesced_batch[self._coalesced_index]
+        permanently_failed = False
         try:
             self.client._post(request.endpoint, request.data)
         except (req.exceptions.ConnectionError, req.exceptions.Timeout):
             # Triggered by:
             #   - server not running (connection refused)
             #   - server not responding (timeout)
-            # Keep the request in the queue and go back to waiting for the
-            # server to become available (the run loop reconnects).
+            # Keep the batch in memory and go back to waiting for the server
+            # to become available (the run loop reconnects).
             self.connected = False
             logger.warning(
                 "Connection refused or timeout, will queue requests until connection is available."
@@ -790,9 +1073,9 @@ class RequestQueue(threading.Thread):
             if response is not None and status_code in self.RETRY_STATUS_CODES:
                 # Transient server-side problem (busy, overloaded, restarting
                 # or behind a flaky proxy) - the request itself is likely
-                # fine, so keep it in the queue and retry. Heartbeats are safe
-                # to replay: a duplicate of an already-processed heartbeat
-                # merges into the last event as a no-op.
+                # fine, so retry it. Heartbeats are safe to replay: a
+                # duplicate of an already-processed heartbeat merges into the
+                # last event as a no-op.
                 delay = _retry_delay(response)
                 logger.warning(
                     f"Server error {status_code}, will retry in {delay}s: {request.endpoint}"
@@ -803,31 +1086,67 @@ class RequestQueue(threading.Thread):
             else:
                 # Client errors (e.g. HTTP 400 - bad request, see
                 # https://github.com/ActivityWatch/activitywatch/issues/815)
-                # are likely to fail forever, so drop the request instead of
-                # blocking the queue.
-                logger.exception(
+                # are likely to fail forever, so drop this request and move on
+                # to the next one.
+                logger.error(
                     f"Request failed ({status_code}), not retrying: {request.data}"
                 )
+                permanently_failed = True
         except Exception:
             logger.exception(f"Unknown error, not retrying: {request.data}")
+            permanently_failed = True
 
-        # Mark the request as done
-        self._task_done()
+        if permanently_failed:
+            sources = (
+                self._coalesced_sources[self._coalesced_index]
+                if self._coalesced_index < len(self._coalesced_sources)
+                else []
+            )
+            if len(sources) > 1:
+                # A merged request was rejected. Retrying it verbatim would
+                # fail the same way, but dropping it would lose every
+                # heartbeat it folded in. Split it back into its originals
+                # and dispatch them individually: a genuinely bad heartbeat
+                # is then dropped alone, as it was before coalescing.
+                logger.warning(
+                    f"Merged request failed, retrying {len(sources)} originals "
+                    f"individually: {request.endpoint}"
+                )
+                self._coalesced_batch[
+                    self._coalesced_index : self._coalesced_index + 1
+                ] = list(sources)
+                self._coalesced_sources[
+                    self._coalesced_index : self._coalesced_index + 1
+                ] = [[original] for original in sources]
+                return
+
+        # Handled (delivered or dropped); advance. Acknowledge the batch only
+        # once every request in it has been handled.
+        self._coalesced_index += 1
+        if self._coalesced_index >= len(self._coalesced_batch):
+            self._task_done()
 
     def run(self) -> None:
         self._stop_event.clear()
-        while not self.should_stop():
-            # Connect
-            while not self._try_connect():
-                logger.warning(
-                    f"Not connected to server, {self._persistqueue.qsize()} requests in queue"
-                )
-                if self.wait(self._attempt_reconnect_interval):
-                    break
+        try:
+            while not self.should_stop():
+                # Connect
+                while not self._try_connect():
+                    logger.warning(
+                        f"Not connected to server, {self._persistqueue.qsize()} requests in queue"
+                    )
+                    if self.wait(self._attempt_reconnect_interval):
+                        break
 
-            # Dispatch requests until connection is lost or thread should stop
-            while self.connected and not self.should_stop():
-                self._dispatch_request()
+                # Dispatch requests until connection is lost or thread should stop
+                while self.connected and not self.should_stop():
+                    self._dispatch_request()
+        finally:
+            if self.should_stop():
+                # A graceful stop can land between two requests of a batch.
+                # Hand the undelivered ones back to the queue so the next
+                # RequestQueue does not resend the ones already delivered.
+                self._requeue_undispatched()
 
     def stop(self) -> None:
         self._stop_event.set()
