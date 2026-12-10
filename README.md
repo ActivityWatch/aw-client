@@ -57,6 +57,58 @@ Commands:
 ```
 
 
+## Server URL configuration
+
+To connect through an HTTPS reverse proxy, set `baseurl` in the `[server]`
+section of your `aw-client` configuration file:
+
+```toml
+[server]
+baseurl = "https://aw.example.com/activitywatch"
+```
+
+Use the URL prefix **before** `/api/0`; a path prefix and a trailing slash are
+supported. Only HTTP(S) URLs without embedded credentials, a query or a fragment
+are accepted. TLS certificate verification remains enabled.
+
+`baseurl` takes precedence over configured `hostname`/`port` and the constructor's
+`protocol`. An explicitly passed `host` or `port` (including CLI `--host`/`--port`)
+opts out of `baseurl` and uses the existing protocol/host/port behavior. An absent
+or empty `baseurl` preserves that behavior too. A profile is an isolated instance
+with its own configuration directory, so set `baseurl` in the `[server]` section of
+that profile's own `aw-client.toml` (for example
+`~/.config/activitywatch-research/aw-client/aw-client.toml`). No
+`[server-<profile>]` section is needed, with one exception.
+
+The `testing` profile: the built-in configuration already defines
+`[server-testing]`, and that section wins over `[server]`. So with
+`--testing` (an alias for `--profile testing`), set `baseurl` in
+`[server-testing]` of the testing profile's own `aw-client.toml`:
+
+```toml
+[server-testing]
+baseurl = "https://aw-testing.example.com/activitywatch"
+```
+
+Local API-key discovery and proxy bypass use the configured URL's actual host
+and port, not the default loopback address. Remote URLs do not receive a key
+read from the local server configuration.
+
+## Desktop-query browser buckets
+
+`fullDesktopQuery` recognizes dedicated `aw-watcher-web-chromium`, `-arc`,
+`-dia` and `-helium` watcher IDs as well as the existing browser types, with
+normal hostname or `-synced-from-<host>` suffixes. Matching is exact on the
+watcher part, so a browser name in the hostname does not select that browser.
+
+Chromium, Arc, Dia, Helium and Brave can also use the generic Chrome extension
+bucket. For each fork, a dedicated bucket explicitly supplied in `bid_browsers`
+takes precedence over the Chrome bucket, regardless of list order. This is
+bucket-presence precedence, not gap filling: if the dedicated bucket has no
+events for an interval, the generic bucket is not used for that fork during
+that interval. As before, the first supplied bucket for each browser is used;
+callers must select the appropriate host's buckets.
+
 ## Debugging
 
 * Run python with `LOG_LEVEL=debug` to get additional debugging output
@@ -72,3 +124,5 @@ The [`examples/`](examples/) directory contains a couple of example scripts, inc
  - [`load_dataframe.py`](https://github.com/ActivityWatch/aw-client/blob/master/examples/load_dataframe.py) - loads events from a host using a categorizing & AFK-filtering query, put result in a pandas dataframe, and export as CSV.
  - [`merge_buckets.py`](examples/merge_buckets.py) - merges two buckets with non-intersecting events by moving all events from one into the other.
  - [`redact_sensitive.py`](examples/redact_sensitive.py) - redact sensitive events.
+
+`load_dataframe.py` also handles empty query results, exporting a header-only CSV when requested.

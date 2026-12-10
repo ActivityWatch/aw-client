@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "aw-client"
-version = "0.5.9"
+version = "0.5.15"
 description = "Client library for ActivityWatch"
 authors = ["Erik Bjäreholt <erik@bjareho.lt>", "Johan Bjäreholt <johan@bjareho.lt>"]
 license = "MPL-2.0"
@@ -17,28 +17,37 @@ aw-client = "aw_client.cli:main"
 
 [tool.poetry.dependencies]
 python = "^3.8"
-aw-core = "^0.5.7"
+aw-core = "^0.5.16"
 requests = "*"
 persist-queue = "*"
 click = "^8.0"
 tabulate = "*"
+tomlkit = "*"
 typing-extensions = "*"
+# Windows has no system IANA database, so `query --timezone` needs it for zoneinfo.
+tzdata = { version = "*", markers = "sys_platform == 'win32'" }
 
-[tool.poetry.dev-dependencies]
-pytest = "^6.0"
-pytest-cov = "*"
+[tool.poetry.group.dev.dependencies]
 mypy = "*"
-pylint = "*"
+ruff = "*"
+pytest = "*"
+pytest-cov = "*"
 types-requests = "*"
 types-tabulate = "*"
-pyupgrade = "^2.32.1"
-black = "^22.3.0"
+gspread = "*"  # used in examples
 
 [tool.mypy]
 files = ["aw_client", "tests", "examples"]
 ignore_missing_imports = true
 check_untyped_defs = true
 
+[tool.ruff]
+target-version = "py38"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "UP"]
+ignore = ["E402", "E501", "B905"]
+
 [build-system]
-requires = ["poetry>=0.12"]
-build-backend = "poetry.masonry.api"
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"

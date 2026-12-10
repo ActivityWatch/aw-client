@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [ master ]
 
+# One run per workflow and ref. On PRs a new push cancels the superseded run.
+# On master the running build finishes, and queued intermediates collapse to
+# the newest commit, so a burst of merges doesn't queue a full build each.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     name: Test examples
@@ -15,15 +22,15 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest]
-        python_version: [3.9]
+        python_version: ["3.10"]
 
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v3
       with:
         submodules: 'recursive'
 
     - name: Set up Python
-      uses: actions/setup-python@v1
+      uses: actions/setup-python@v4
       with:
         python-version: ${{ matrix.python_version }}
 

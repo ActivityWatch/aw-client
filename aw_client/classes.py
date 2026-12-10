@@ -4,7 +4,19 @@ Default classes
 Taken from default classes in aw-webui
 """
 
-from typing import List, Dict, Any, Tuple
+import logging
+import random
+from typing import (
+    Any,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+)
+
+import aw_client
+
+logger = logging.getLogger(__name__)
 
 CategoryId = List[str]
 CategorySpec = Dict[str, Any]
@@ -52,3 +64,28 @@ default_classes: List[Tuple[CategoryId, CategorySpec]] = [
         {"type": "regex", "regex": "Gmail|Thunderbird|mutt|alpine"},
     ),
 ]
+
+
+def get_classes(
+    awc: Optional[aw_client.ActivityWatchClient] = None,
+) -> List[Tuple[List[str], dict]]:
+    """
+    Get classes from server-side settings using the supplied client, or a new default client.
+    Missing, empty or unavailable settings fall back to the default classes.
+    """
+    if awc is None:
+        awc = aw_client.ActivityWatchClient(f"get-setting-{random.randint(0, 10000)}")
+    try:
+        classes = awc.get_setting("classes")
+    except Exception:
+        logger.warning(
+            "Failed to get classes from server, using default classes as fallback"
+        )
+        return default_classes
+    if not classes:
+        logger.warning(
+            "Classes setting is empty/unset, using default classes as fallback"
+        )
+        return default_classes
+    # map into list of tuples
+    return [(v["name"], v["rule"]) for v in classes]

@@ -2,20 +2,23 @@
 Load ActivityWatch data into a dataframe, and export as CSV.
 """
 
+import os
+import socket
 from datetime import datetime, timedelta, timezone
 
+import iso8601
 import pandas as pd
-
 from aw_client import ActivityWatchClient
-from aw_client.queries import canonicalEvents, DesktopQueryParams
 from aw_client.classes import default_classes
+from aw_client.queries import DesktopQueryParams, canonicalEvents
 
 
 def build_query() -> str:
+    hostname = "fakedata" if os.getenv("CI") else socket.gethostname()
     canonicalQuery = canonicalEvents(
         DesktopQueryParams(
-            bid_window="aw-watcher-window_",
-            bid_afk="aw-watcher-afk_",
+            bid_window=f"aw-watcher-window_{hostname}",
+            bid_afk=f"aw-watcher-afk_{hostname}",
             classes=default_classes,
         )
     )
@@ -46,8 +49,15 @@ def main() -> None:
     for e in events:
         e["$category"] = " > ".join(e["$category"])
 
-    df = pd.json_normalize(events)
-    df["timestamp"] = pd.to_datetime(df["timestamp"], infer_datetime_format=True)
+    df = (
+        pd.json_normalize(events)
+        if events
+        else pd.DataFrame(columns=["timestamp", "duration", "$category"])
+    )
+    df["timestamp"] = pd.to_datetime(
+        df["timestamp"].apply(iso8601.parse_date), utc=True
+    )
+    df["duration"] = pd.to_timedelta(df["duration"])
     df.set_index("timestamp", inplace=True)
 
     print(df)

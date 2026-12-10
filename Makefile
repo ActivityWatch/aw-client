@@ -5,7 +5,9 @@ build:
 
 test:
 	python -c "import aw_client"
-	pytest -s -vv tests/test_requestqueue.py
+	# test_client.py needs a live server, test_failqueue.py is interactive, and
+	# test_auth.py sets XDG_* (ignored by platformdirs on macOS/Windows).
+	pytest -s -vv tests --ignore=tests/test_client.py --ignore=tests/test_failqueue.py --ignore=tests/test_auth.py
 
 test-integration:
 	pytest -v tests/test_client.py
@@ -13,16 +15,19 @@ test-integration:
 test-examples:
 	cd examples; pytest -v *.py
 	cd examples; yes | python3 load_dataframe.py
-	cd examples; python3 working_hours.py
+	cd examples; python3 working_hours.py 'activitywatch|aw-|github.com' fakedata
+
+lint:
+	ruff check .
+
+lint-fix:
+	ruff check --fix .
 
 typecheck:
 	poetry run mypy
 
-PYFILES=aw_client/*.py examples/*.py
-
-lint-fix:
-	pyupgrade --py37-plus ${PYFILES}
-	black .
+format:
+	ruff format .
 
 clean:
 	rm -rf build dist

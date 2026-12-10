@@ -1,35 +1,27 @@
 #!/usr/bin/env python3
+
 import json
-import argparse
 import logging
 import textwrap
-from typing import List
-from datetime import timedelta, datetime, timezone
+
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
+from zoneinfo import ZoneInfo
 
 import click
+from aw_core import Event
 from tabulate import tabulate
 
-from aw_core import Event
-
 import aw_client
-from . import queries
-from .classes import default_classes
 
+from . import queries
+from .classes import get_classes
 
 now = datetime.now(timezone.utc)
 td1day = timedelta(days=1)
 td1yr = timedelta(days=365)
 
 logger = logging.getLogger(__name__)
-
-
-def _valid_date(s):
-    # https://stackoverflow.com/questions/25470844/specify-format-for-input-arguments-argparse-python
-    try:
-        return datetime.strptime(s, "%Y-%m-%d")
-    except ValueError:
-        msg = f"Not a valid date: '{s}'."
-        raise argparse.ArgumentTypeError(msg)
 
 
 class _Context:
@@ -41,13 +33,14 @@ class _Context:
 )
 @click.option(
     "--host",
-    default="127.0.0.1",
-    help="Address of host",
+    default=None,
+    help="Address of host (default: profile config)",
 )
 @click.option(
     "--port",
-    default=5600,
-    help="Port to use",
+    default=None,
+    type=int,
+    help="Port to use (default: profile config, 5600 / 5666)",
 )
 @click.option(
     "-v",
@@ -56,13 +49,29 @@ class _Context:
     help="Verbosity",
 )
 @click.option("--testing", is_flag=True, help="Set to use testing ports by default")
+@click.option(
+    "--profile",
+    default=None,
+    help="Named instance profile. --testing is an alias for --profile testing.",
+)
 @click.pass_context
-def main(ctx, testing: bool, verbose: bool, host: str, port: int):
+def main(
+    ctx,
+    testing: bool,
+    verbose: bool,
+    host: Optional[str],
+    port: Optional[int],
+    profile: Optional[str],
+):
     ctx.obj = _Context()
+    # default=None so `--port 5600` is a real override, not discarded as
+    # "the Click default". None lets ActivityWatchClient read the profile
+    # config (5600 / 5666 / baked research port).
     ctx.obj.client = aw_client.ActivityWatchClient(
         host=host,
-        port=port if port != 5600 else (5666 if testing else 5600),
+        port=port,
         testing=testing,
+        profile=profile,
     )
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
 
@@ -108,9 +117,14 @@ def events(obj: _Context, bucket_id: str):
 @click.argument("path")
 @click.option("--name")
 @click.option("--cache", is_flag=True)
-@click.option("--json", is_flag=True)
+@click.option("--json", "_json", is_flag=True)
 @click.option("--start", default=now - td1day, type=click.DateTime())
 @click.option("--stop", default=now + td1yr, type=click.DateTime())
+@click.option(
+    "--timezone",
+    help="Time zone for start and stop options."
+    " Must be a valid IANA identifier like e.g. 'Europe/Warsaw'.",
+)
 @click.pass_obj
 def query(
     obj: _Context,
@@ -119,19 +133,39 @@ def query(
     _json: bool,
     start: datetime,
     stop: datetime,
-    name: str = None,
+    timezone: str,
+    name: Optional[str] = None,
 ):
     with open(path) as f:
         query = f.read()
-    result = obj.client.query(query, [(start, stop)], cache=cache, name=name)
+
+    if timezone:
+        zone_info = ZoneInfo(timezone)
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=zone_info)
+        if stop.tzinfo is None:
+            stop = stop.replace(tzinfo=zone_info)
+
+    result = obj.client.query(query, [(start, stop)], cache=cache or None, name=name)
     if _json:
         print(json.dumps(result))
     else:
         for period in result:
+            # AQL can return any JSON value, not only lists of events.
+            if not (
+                isinstance(period, list)
+                and all(
+                    isinstance(event, dict)
+                    and type(event.get("duration")) in (int, float)
+                    and isinstance(event.get("data"), dict)
+                    for event in period
+                )
+            ):
+                print(json.dumps(period))
+                continue
+
             print(f"Showing 10 out of {len(period)} events:")
             for event in period[:10]:
-                event.pop("id")
-                event.pop("timestamp")
                 print(
                     " - Duration: {} \tData: {}".format(
                         str(timedelta(seconds=event["duration"])).split(".")[0],
@@ -146,9 +180,11 @@ def query(
 
 @main.command(help="Generate an activity report")
 @click.argument("hostname")
+@click.option("--name", help="Query name (required with --cache)")
 @click.option("--cache", is_flag=True)
 @click.option("--start", default=now - td1day, type=click.DateTime())
 @click.option("--stop", default=now + td1yr, type=click.DateTime())
+@click.option("--limit", default=10)
 @click.pass_obj
 def report(
     obj: _Context,
@@ -156,7 +192,8 @@ def report(
     cache: bool,
     start: datetime,
     stop: datetime,
-    name: str = None,
+    name: Optional[str] = None,
+    limit: int = 10,
 ):
     logger.info(f"Querying between {start} and {stop}")
     bid_window = f"aw-watcher-window_{hostname}"
@@ -169,10 +206,7 @@ def report(
 
     bid_browsers: List[str] = []
 
-    # TODO: Allow loading from toml
-    logger.info("Using default classes")
-    classes = default_classes
-
+    classes = get_classes(obj.client)
     params = queries.DesktopQueryParams(
         bid_browsers=bid_browsers,
         classes=classes,
@@ -185,7 +219,7 @@ def report(
     query = queries.fullDesktopQuery(params)
     logger.debug("Query: \n" + queries.pretty_query(query))
 
-    result = obj.client.query(query, [(start, stop)], cache=cache, name=name)
+    result = obj.client.query(query, [(start, stop)], cache=cache or None, name=name)
 
     # TODO: Print titles, apps, categories, with most time
     for period in result:
@@ -196,16 +230,16 @@ def report(
         print_top(
             cat_events,
             lambda e: " > ".join(e.data["$category"]),
-            title="Top categories",
+            title="Categories",
+            n=limit,
         )
 
         title_events = _parse_events(period["window"]["title_events"])
-        print_top(title_events, lambda e: e.data["title"], title="Top titles")
+        print_top(title_events, lambda e: e.data["title"], title="Titles", n=limit)
 
-        active_events = _parse_events(period["window"]["title_events"])
         print(
             "Total duration:\t",
-            sum((e.duration for e in active_events), timedelta()),
+            timedelta(seconds=period["window"]["duration"]),
         )
 
 
@@ -213,11 +247,8 @@ def _parse_events(events: List[dict]) -> List[Event]:
     return [Event(**event) for event in events]
 
 
-def print_top(events: List[Event], key=lambda e: e.data, title="Events"):
-    print(
-        title
-        + (f" (showing 10 out of {len(events)} events)" if len(events) > 10 else "")
-    )
+def print_top(events: List[Event], key=lambda e: e.data, title="Events", n=10):
+    print(f"Top {n} {title}" + (f" (out of {len(events)})" if len(events) > 10 else ""))
     print(
         tabulate(
             [
@@ -232,9 +263,16 @@ def print_top(events: List[Event], key=lambda e: e.data, title="Events"):
 
 @main.command(help="Query 'canonical events' for a single host (filtered, classified)")
 @click.argument("hostname")
+@click.option("--name", help="Query name (required with --cache)")
 @click.option("--cache", is_flag=True)
 @click.option("--start", default=now - td1day, type=click.DateTime())
 @click.option("--stop", default=now + td1yr, type=click.DateTime())
+@click.option(
+    "--format",
+    type=click.Choice(["table", "json"]),
+    default="table",
+    help="Output format (table or json)",
+)
 @click.pass_obj
 def canonical(
     obj: _Context,
@@ -242,7 +280,8 @@ def canonical(
     cache: bool,
     start: datetime,
     stop: datetime,
-    name: str = None,
+    format: str,
+    name: Optional[str] = None,
 ):
     logger.info(f"Querying between {start} and {stop}")
     bid_window = f"aw-watcher-window_{hostname}"
@@ -253,7 +292,7 @@ def canonical(
     if not stop.tzinfo:
         stop = stop.astimezone()
 
-    classes = default_classes
+    classes = get_classes(obj.client)
 
     query = queries.canonicalEvents(
         queries.DesktopQueryParams(
@@ -265,33 +304,47 @@ def canonical(
     query = f"""{query}\n RETURN = events;"""
     logger.debug("Query: \n" + queries.pretty_query(query))
 
-    result = obj.client.query(query, [(start, stop)], cache=cache, name=name)
+    result = obj.client.query(query, [(start, stop)], cache=cache or None, name=name)
 
     # TODO: Print titles, apps, categories, with most time
     for period in result:
-        print()
         events = _parse_events(period)
-        print(f"Showing last 10 out of {len(events)} events:")
 
-        print(
-            tabulate(
-                [
-                    (
-                        str(e.timestamp).split(".")[0],
-                        str(e.duration).split(".")[0],
-                        f'[{e.data["app"]}] {textwrap.shorten(e.data["title"], 60, placeholder="...")}',
-                    )
-                    for e in events[-10:]
-                ],
-                headers=["Timestamp", "Duration", "Data"],
+        if format == "json":
+            # Output as JSON array with ISO-8601 timestamps
+            json_events = [
+                {
+                    "timestamp": e.timestamp.isoformat(),
+                    "duration": e.duration.total_seconds(),
+                    "data": e.data,
+                }
+                for e in events
+            ]
+            print(json.dumps(json_events))
+        else:
+            # Table format (original behavior)
+            print()
+            print(f"Showing last 10 out of {len(events)} events:")
+
+            print(
+                tabulate(
+                    [
+                        (
+                            str(e.timestamp).split(".")[0],
+                            str(e.duration).split(".")[0],
+                            f"[{e.data['app']}] {textwrap.shorten(e.data['title'], 60, placeholder='...')}",
+                        )
+                        for e in events[-10:]
+                    ],
+                    headers=["Timestamp", "Duration", "Data"],
+                )
             )
-        )
 
-        print()
-        print(
-            "Total duration:\t",
-            timedelta(seconds=sum(e["duration"] for e in period)),
-        )
+            print()
+            print(
+                "Total duration:\t",
+                timedelta(seconds=sum(e["duration"] for e in period)),
+            )
 
 
 if __name__ == "__main__":
