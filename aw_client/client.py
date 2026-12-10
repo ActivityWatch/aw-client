@@ -187,6 +187,14 @@ class ActivityWatchClient:
 
         self.commit_interval = client_config["commit_interval"]
 
+        # Buckets to (re)create whenever the queue connects. The client owns
+        # them, not the queue, so replacing the worker in disconnect() cannot
+        # lose a registration or undo a delete that is in flight. The lock only
+        # guards this list and the queue's connected flag. Never hold it across
+        # a request: requests have no timeout, and a stalled server must not
+        # block registering a bucket while offline.
+        self._registered_buckets = []  # type: List[Bucket]
+        self._buckets_lock = threading.Lock()
         self.request_queue = RequestQueue(self)
         # Dict of each last heartbeat in each bucket
         self.last_heartbeat = {}  # type: Dict[str, Event]
@@ -453,7 +461,22 @@ class ActivityWatchClient:
             self._post(endpoint, data)
 
     def delete_bucket(self, bucket_id: str, force: bool = False):
-        self._delete(f"buckets/{bucket_id}" + ("?force=1" if force else ""))
+        # Forget the registration first, so a reconnect during the DELETE does
+        # not recreate the bucket.
+        forgotten = self.request_queue.unregister_bucket(bucket_id)
+        try:
+            self._delete(f"buckets/{bucket_id}" + ("?force=1" if force else ""))
+        except Exception as e:
+            # 404: already gone, which is the state the caller asked for.
+            # Otherwise the bucket may still exist: keep it registered.
+            response = getattr(e, "response", None)
+            if response is None or response.status_code != 404:
+                # Register again rather than put the entries back: a reconnect
+                # that finished meanwhile skipped them, and only registering
+                # creates the bucket when the queue is already connected.
+                for bucket in forgotten:
+                    self.request_queue.register_bucket(bucket.id, bucket.type)
+            raise
 
     # @deprecated
     def setup_bucket(self, bucket_id: str, event_type: str):
@@ -547,8 +570,9 @@ class ActivityWatchClient:
         self.request_queue.join()
 
         # Throw away old thread object, create new one since same thread cannot be started twice
+        old_queue = self.request_queue
         self.request_queue = RequestQueue(
-            self, persistqueue_path=self.request_queue.persistqueue_path
+            self, persistqueue_path=old_queue.persistqueue_path
         )
         # Reset so warn-before-connect fires again if user calls queued ops before reconnecting
         self._warned_queue_before_connect = False
@@ -645,9 +669,6 @@ class RequestQueue(threading.Thread):
         self.connected = False
         self._stop_event = threading.Event()
 
-        # Buckets that will have events queued to them, will be created if they don't exist
-        self._registered_buckets = []  # type: List[Bucket]
-
         self._attempt_reconnect_interval = 10
 
         if persistqueue_path is None:
@@ -713,14 +734,33 @@ class RequestQueue(threading.Thread):
                 self._current = None
                 return
 
+    @property
+    def _registered_buckets(self) -> List[Bucket]:
+        # Buckets that will have events queued to them, created if they don't
+        # exist. Kept on the client so they survive replacing this thread.
+        return self.client._registered_buckets
+
     def _create_buckets(self) -> None:
-        for bucket in self._registered_buckets:
-            self.client.create_bucket(bucket.id, bucket.type)
+        done = []  # type: List[Bucket]
+        while True:
+            with self.client._buckets_lock:
+                # Compare by identity: a bucket deleted and registered again
+                # equals its old entry but has not been created yet.
+                pending = [
+                    b for b in self._registered_buckets if not any(b is d for d in done)
+                ]
+                if not pending:
+                    # Publish success under the lock: a registration either
+                    # joins this pass or sees a connected queue and creates
+                    # its bucket itself.
+                    self.connected = True
+                    return
+            self.client.create_bucket(pending[0].id, pending[0].type)
+            done.append(pending[0])
 
     def _try_connect(self) -> bool:
         try:  # Try to connect
             self._create_buckets()
-            self.connected = True
             logger.info(
                 f"Connection to aw-server established by {self.client.client_name}"
             )
@@ -859,14 +899,27 @@ class RequestQueue(threading.Thread):
             self._queue_write_failing = False
         return True
 
-    def register_bucket(self, bucket_id: str, event_type: str) -> None:
-        bucket = Bucket(bucket_id, event_type)
-        self._registered_buckets.append(bucket)
+    def unregister_bucket(self, bucket_id: str) -> List[Bucket]:
+        """Forget a bucket so reconnect won't recreate it. Returns what was removed."""
+        registered = self._registered_buckets
+        with self.client._buckets_lock:
+            forgotten = [b for b in registered if b.id == bucket_id]
+            for bucket in forgotten:
+                registered.remove(bucket)
+        return forgotten
 
-        if not self.connected:
+    def register_bucket(self, bucket_id: str, event_type: str) -> None:
+        with self.client._buckets_lock:
+            self._registered_buckets.append(Bucket(bucket_id, event_type))
+            # disconnect() may have replaced this queue. Check the one serving
+            # the client now: its creation pass either already ran (connected,
+            # so POST here) or will include this bucket from the shared list.
+            current = self.client.request_queue
+            connected = current.connected
+        if not connected:
             return
 
         try:
             self.client.create_bucket(bucket_id, event_type)
         except req.RequestException:
-            self.connected = False
+            current.connected = False
