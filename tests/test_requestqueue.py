@@ -332,13 +332,12 @@ def test_transient_ack_error_does_not_kill_queue_thread(tmp_path):
     failures = [sqlite3.OperationalError("disk I/O error")]
 
     def flaky_task_done():
-        request = rq._current
-        assert request is not None
+        assert [request.data["n"] for request in rq._current_batch] == [1, 2]
         if failures:
-            operations.append(("ack_failed", request.data["n"]))
+            operations.append(("ack_failed", (1, 2)))
             raise failures.pop()
         real_task_done()
-        operations.append(("acked", request.data["n"]))
+        operations.append(("acked", (1, 2)))
 
     rq._persistqueue.task_done = flaky_task_done  # type: ignore
     rq.add_request("/api/0/buckets/test/heartbeat", {"n": 1})
@@ -349,10 +348,9 @@ def test_transient_ack_error_does_not_kill_queue_thread(tmp_path):
         assert rq.is_alive()
         assert operations == [
             ("post", 1),
-            ("ack_failed", 1),
-            ("acked", 1),
             ("post", 2),
-            ("acked", 2),
+            ("ack_failed", (1, 2)),
+            ("acked", (1, 2)),
         ]
     finally:
         rq.stop()
@@ -391,8 +389,8 @@ def test_ack_retry_stops_without_losing_persisted_request(tmp_path, error_type):
 
     assert not rq.is_alive()
     assert client.post_calls == 1
-    assert rq._current is not None
-    assert rq._current.data == {"n": 1}
+    assert rq._batch_in_flight
+    assert [request.data for request in rq._current_batch] == [{"n": 1}]
     restarted = _fresh_queue(client, tmp_path)
     request = restarted._get_next()
     assert request is not None
@@ -403,7 +401,8 @@ def test_ack_failure_warns_once(caplog, tmp_path):
     """A sustained local ack failure warns once, not once per retry."""
     client = MockClient()
     rq = _fresh_queue(client, tmp_path)
-    rq._current = object()  # type: ignore[assignment]
+    rq.add_request("/api/0/buckets/test/heartbeat", {"n": 1})
+    assert rq._get_next_batch()
 
     attempts = 0
 
@@ -426,14 +425,16 @@ def test_ack_failure_warns_once(caplog, tmp_path):
     debug = [r for r in caplog.records if "(still failing)" in r.message]
     assert len(warnings) == 1
     assert len(debug) == 2
-    assert rq._current is not None
+    assert rq._current_batch
+    assert rq._batch_in_flight
 
 
 def test_ack_recovery_is_logged_once(caplog, tmp_path):
     """A recovered local ack logs the success once and clears the current request."""
     client = MockClient()
     rq = _fresh_queue(client, tmp_path)
-    rq._current = object()  # type: ignore[assignment]
+    rq.add_request("/api/0/buckets/test/heartbeat", {"n": 1})
+    assert rq._get_next_batch()
 
     calls = 0
 
@@ -451,7 +452,8 @@ def test_ack_recovery_is_logged_once(caplog, tmp_path):
 
     recovered = [r for r in caplog.records if "succeeded again" in r.message]
     assert len(recovered) == 1
-    assert rq._current is None
+    assert not rq._current_batch
+    assert not rq._batch_in_flight
 
 
 def test_shutdown_during_successful_send_still_acknowledges(tmp_path):
@@ -465,7 +467,8 @@ def test_shutdown_during_successful_send_still_acknowledges(tmp_path):
     rq.add_request("/api/0/buckets/test/heartbeat", {"n": 1})
     rq._dispatch_request()
     assert rq.should_stop()
-    assert rq._current is None
+    assert not rq._current_batch
+    assert not rq._batch_in_flight
     restarted = _fresh_queue(MockClient(), tmp_path)
     assert restarted._get_next() is None
 
