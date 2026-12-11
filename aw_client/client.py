@@ -453,6 +453,13 @@ class ActivityWatchClient:
             self._post(endpoint, data)
 
     def delete_bucket(self, bucket_id: str, force: bool = False):
+        """Delete a bucket and all its events.
+
+        ``force`` is kept for compatibility. It sends ``?force=1``, which
+        aw-server-rust and current aw-server (Python) accept and ignore.
+        Only older aw-server (Python) releases outside testing mode needed it
+        and rejected the delete with 401 without it.
+        """
         self._delete(f"buckets/{bucket_id}" + ("?force=1" if force else ""))
 
     # @deprecated
