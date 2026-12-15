@@ -4,7 +4,9 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from typing import cast
+from typing import List, cast
+
+import pytest
 
 from aw_client.client import ActivityWatchClient, RequestQueue
 
@@ -65,3 +67,40 @@ def test_data_dir_creation_race_is_tolerated(tmp_path, monkeypatch):
     assert calls == ["aw-client", "aw-client"]
     assert queue.persistqueue_path.startswith(str(tmp_path))
     assert (tmp_path / "queued").is_dir()
+
+
+@pytest.mark.parametrize("racing_dir", ["config", "cache"])
+@pytest.mark.parametrize("watcher", ["aw-watcher-window", "aw-watcher-afk"])
+def test_client_startup_tolerates_directory_race(
+    tmp_path, monkeypatch, racing_dir, watcher
+):
+    """Exercise the full constructor with released aw-core's real dir helpers."""
+    import aw_core.dirs
+
+    for kind in ("config", "cache", "data"):
+        monkeypatch.setattr(
+            aw_core.dirs.platformdirs,
+            f"user_{kind}_dir",
+            lambda *args, _kind=kind, **kwargs: str(tmp_path / _kind),
+        )
+    monkeypatch.delenv("AW_PROFILE", raising=False)
+    leaf = "aw-client" if racing_dir == "config" else "client_locks"
+    target = tmp_path / racing_dir / leaf
+    makedirs = os.makedirs
+    raced: List[str] = []
+
+    def lose_creation_race(path, *args, **kwargs):
+        if os.fspath(path) == str(target) and not raced:
+            raced.append(path)
+            # Another watcher creates the directory after ensure_path_exists'
+            # exists check, but before this watcher's makedirs call.
+            makedirs(path, exist_ok=True)
+        return makedirs(path, *args, **kwargs)
+
+    monkeypatch.setattr(aw_core.dirs.os, "makedirs", lose_creation_race)
+
+    client = ActivityWatchClient(watcher)
+
+    assert raced == [str(target)]
+    assert target.is_dir()
+    assert client.request_queue.add_request("buckets/startup/heartbeat", {"data": {}})
