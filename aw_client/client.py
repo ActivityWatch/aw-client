@@ -653,8 +653,7 @@ class RequestQueue(threading.Thread):
         if persistqueue_path is None:
             data_dir = get_data_dir("aw-client")
             queued_dir = os.path.join(data_dir, "queued")
-            if not os.path.exists(queued_dir):
-                os.makedirs(queued_dir)
+            os.makedirs(queued_dir, exist_ok=True)
 
             profile = getattr(client, "profile", None)
             suffix = (
