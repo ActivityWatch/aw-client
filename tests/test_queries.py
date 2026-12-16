@@ -793,3 +793,59 @@ def test_explicit_empty_classes_are_not_replaced_by_server_settings(monkeypatch)
 
     assert params.classes == []
     assert "categorize(events, [])" in query
+
+
+@pytest.mark.parametrize("builder", ["desktop", "android", "multidevice"])
+@pytest.mark.parametrize("source", ["explicit", "settings"])
+def test_empty_classes_query_execution(datastore, monkeypatch, builder, source):
+    def get_empty_classes():
+        if source == "explicit":
+            raise AssertionError("classes=[] must not fetch server settings")
+        return []
+
+    monkeypatch.setattr("aw_client.queries.get_classes", get_empty_classes)
+    _insert(
+        datastore,
+        "aw-watcher-window_desk",
+        "currentwindow",
+        "desk",
+        [(0, 10, {"app": "code", "title": "code"})],
+    )
+    _insert(
+        datastore,
+        "aw-watcher-afk_desk",
+        "afkstatus",
+        "desk",
+        [(0, 10, {"status": "not-afk"})],
+    )
+    _insert(
+        datastore,
+        "aw-watcher-android_phone",
+        "currentwindow",
+        "phone",
+        [(5, 15, {"app": "code", "title": "code"})],
+    )
+    hosts = multideviceHostParams(
+        _buckets(datastore), classes=[] if source == "explicit" else None
+    )
+    if builder == "desktop":
+        result = query2.query(
+            "test", fullDesktopQuery(hosts[0]), _t(0), _t(15), datastore
+        )
+        events = result["events"]
+        assert result["window"]["duration"] == timedelta(minutes=10)
+        categories = result["window"]["cat_events"]
+        assert len(categories) == 1
+        assert categories[0]["data"]["$category"] == ["Uncategorized"]
+        assert _minutes(categories) == pytest.approx(10)
+    else:
+        fragment = (
+            canonicalMultideviceEvents(hosts)
+            if builder == "multidevice"
+            else canonicalEvents(hosts[1])
+        )
+        events = _run(datastore, fragment + "\nRETURN = events;")
+    assert events
+    assert all(e["data"]["$category"] == ["Uncategorized"] for e in events)
+    assert _minutes(events) == pytest.approx(15 if builder == "multidevice" else 10)
+    _assert_no_overlap(events)

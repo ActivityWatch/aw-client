@@ -91,7 +91,13 @@ def get_classes(
             classes = json.loads(classes)
         except ValueError:
             classes = None
-    if not isinstance(classes, list):
+    if not isinstance(classes, list) or not all(
+        isinstance(v, dict)
+        and isinstance(v.get("name"), list)
+        and all(isinstance(part, str) for part in v["name"])
+        and isinstance(v.get("rule"), dict)
+        for v in classes
+    ):
         logger.warning(
             "Classes setting is unset or invalid, using default classes as fallback"
         )

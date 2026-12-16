@@ -17,7 +17,10 @@ SAVED_CLASSES = [
 
 
 @pytest.mark.parametrize("command", ["report", "canonical"])
-@pytest.mark.parametrize("setting", [SAVED_CLASSES, None, [], "lookup-error"])
+@pytest.mark.parametrize(
+    "setting",
+    [SAVED_CLASSES, None, [], "lookup-error", '["Work"]', '[{"name": ["A"]}]'],
+)
 @pytest.mark.parametrize(
     "options, expected",
     [
@@ -97,6 +100,12 @@ def test_commands_resolve_categories_on_selected_client(
         "[]",
         "not json",
         {},
+        [1],
+        '["Work"]',
+        '[{"name": ["A"]}]',
+        [{"name": "Work", "rule": {}}],
+        [{"name": [1], "rule": {}}],
+        [{"name": ["Work"], "rule": None}],
         "lookup-error",
     ],
 )
