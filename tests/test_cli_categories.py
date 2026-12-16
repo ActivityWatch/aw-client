@@ -89,7 +89,16 @@ def test_commands_resolve_categories_on_selected_client(
 @pytest.mark.parametrize("standalone", [False, True])
 @pytest.mark.parametrize(
     "setting",
-    [SAVED_CLASSES, json.dumps(SAVED_CLASSES), None, [], "[]", "not json", {}, "lookup-error"],
+    [
+        SAVED_CLASSES,
+        json.dumps(SAVED_CLASSES),
+        None,
+        [],
+        "[]",
+        "not json",
+        {},
+        "lookup-error",
+    ],
 )
 def test_get_classes_compatibility(monkeypatch, standalone, setting):
     client = Mock(spec=ActivityWatchClient)
