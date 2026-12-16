@@ -488,7 +488,7 @@ def test_full_desktop_params_unchanged(monkeypatch, explicit_classes, with_brows
         bid_window='aw-watcher-window_"desk"',
         bid_afk='aw-watcher-afk_"desk"',
         bid_browsers=['aw-watcher-web-chrome_"desk"'] if with_browser else [],
-        classes=deepcopy(CLASSES) if explicit_classes else [],
+        classes=deepcopy(CLASSES) if explicit_classes else None,
         filter_classes=[["Work"]],
     )
     before = asdict(params)
@@ -549,7 +549,7 @@ def test_full_desktop_repeated_query_execution(
         bid_window=window,
         bid_afk=afk,
         bid_browsers=[browser] if with_browser else [],
-        classes=deepcopy(CLASSES) if explicit_classes else [],
+        classes=deepcopy(CLASSES) if explicit_classes else None,
         filter_classes=[["Work"]],
     )
     before = asdict(params)
@@ -780,3 +780,16 @@ def test_browser_bucket_alias_cross_fork_precedence(datastore):
         event["data"]["url"]: event["duration"].total_seconds()
         for event in result["browser"]["urls"]
     } == {"https://generic.test/page": 300, "https://dedicated.test/page": 300}
+
+
+def test_explicit_empty_classes_are_not_replaced_by_server_settings(monkeypatch):
+    def fail():
+        raise AssertionError("classes=[] must not fetch server settings")
+
+    monkeypatch.setattr("aw_client.queries.get_classes", fail)
+    params = DesktopQueryParams(bid_window="w", bid_afk="a", classes=[])
+
+    query = fullDesktopQuery(params)
+
+    assert params.classes == []
+    assert "categorize(events, [])" in query
