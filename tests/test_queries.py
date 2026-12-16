@@ -829,8 +829,10 @@ def test_empty_classes_query_execution(datastore, monkeypatch, builder, source):
         _buckets(datastore), classes=[] if source == "explicit" else None
     )
     if builder == "desktop":
+        desktop = hosts[0]
+        assert isDesktopParams(desktop)
         result = query2.query(
-            "test", fullDesktopQuery(hosts[0]), _t(0), _t(15), datastore
+            "test", fullDesktopQuery(desktop), _t(0), _t(15), datastore
         )
         events = result["events"]
         assert result["window"]["duration"] == timedelta(minutes=10)
