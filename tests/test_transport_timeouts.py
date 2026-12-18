@@ -276,6 +276,11 @@ def test_disconnect_during_bucket_registration(isolated_client):
             assert not errors
             assert not queue.is_alive()
             assert not client.request_queue.is_alive()
+            # The skipped bucket must still be created after reconnecting.
+            assert [b.id for b in client.request_queue._registered_buckets] == [
+                "first",
+                "second",
+            ]
         finally:
             queue.stop()
     thread.join(2)
