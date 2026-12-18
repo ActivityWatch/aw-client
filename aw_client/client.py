@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import warnings
 from collections import deque, namedtuple
+from contextlib import contextmanager
 from datetime import datetime
 from time import monotonic, sleep
 from typing import (
@@ -22,6 +23,16 @@ from typing import (
     Union,
 )
 from urllib.parse import urlsplit
+
+try:  # POSIX advisory locking; absent on Windows.
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None  # type: ignore[assignment]
+
+# Typed as Any: typeshed only declares flock/LOCK_* on POSIX, so a direct
+# attribute access fails mypy when checking on Windows. The runtime path is
+# guarded by the None check below.
+fcntl: Any = _fcntl
 
 import persistqueue
 import requests as req
@@ -71,6 +82,96 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _queue_destination(address: str) -> Tuple[str, str, int, str]:
+    """Canonical HTTP destination, without credentials or filename-unsafe text.
+
+    Do not resolve DNS or merge different loopback names: those can route to
+    different virtual hosts. Preserve path case and escaping for proxy routes.
+    """
+    destination = urlsplit(address)
+    host = (destination.hostname or "").lower()
+    try:
+        host = ipaddress.ip_address(host).compressed
+    except ValueError:
+        # A DNS hostname has no IP spelling to compress; keep its lowercase form.
+        pass
+    port = destination.port
+    if port is None:
+        port = 443 if destination.scheme == "https" else 80
+    return destination.scheme.lower(), host, port, destination.path.rstrip("/")
+
+
+def _default_owned_marker(legacy_path: str) -> str:
+    return legacy_path + ".default-owned"
+
+
+@contextmanager
+def _legacy_queue_lock(legacy_path: str):
+    """Serialize adoption against the default client's ownership claim.
+
+    Without this, claiming the marker and adopting the directory are a
+    check-then-act race: a non-default client could pass the marker check just
+    before the default client creates the marker and opens the queue, then
+    rename a live SQLite directory out from under that open connection.
+    Advisory ``flock`` is POSIX-only; on Windows both sides still write the
+    marker before opening, which leaves only a microsecond-wide window.
+    """
+    if fcntl is None:
+        yield
+        return
+    fd = os.open(legacy_path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _adopt_legacy_queue(legacy_path: str, destination_path: str) -> None:
+    """Hand an unbound pre-upgrade queue to the first non-default destination.
+
+    Before destination-bound queues every destination shared the legacy queue,
+    so a client pointed at a custom host/port/profile server had its backlog
+    there. Rename (atomic, no copy) it to that destination's queue once, so a
+    backlog is neither stranded nor replayed to two servers. The default local
+    destination keeps the legacy path itself and never reaches this.
+
+    Once the default destination has opened the legacy path it is that
+    destination's live queue, not a pre-upgrade backlog, and it is marked as
+    such: never adopt a marked queue, or its pending local heartbeats would
+    be sent to another server. The check and rename run under the same lock the
+    default client takes while marking, so a live queue is never renamed.
+    """
+    with _legacy_queue_lock(legacy_path):
+        if (
+            not os.path.isdir(legacy_path)
+            or os.path.exists(destination_path)
+            or os.path.exists(_default_owned_marker(legacy_path))
+        ):
+            return
+        _rename_legacy_queue(legacy_path, destination_path)
+
+
+def _rename_legacy_queue(legacy_path: str, destination_path: str) -> None:
+    try:
+        os.rename(legacy_path, destination_path)
+    except OSError as e:
+        logger.warning(
+            "Could not adopt legacy queue %s for this server (%s); "
+            "pending heartbeats stay in the legacy queue",
+            legacy_path,
+            e,
+        )
+    else:
+        logger.info(
+            "Adopted legacy heartbeat queue %s for this server destination",
+            legacy_path,
+        )
 
 
 def _dt_is_tzaware(dt: datetime) -> bool:
@@ -218,12 +319,18 @@ class ActivityWatchClient:
         return request_headers
 
     @always_raise_for_request_errors
-    def _get(self, endpoint: str, params: Optional[dict] = None) -> req.Response:
+    def _get(
+        self,
+        endpoint: str,
+        params: Optional[dict] = None,
+        timeout: Optional[float] = None,
+    ) -> req.Response:
         return req.get(
             self._url(endpoint),
             params=params,
             headers=self._headers(),
             proxies=self._proxies,
+            timeout=timeout,
         )
 
     @always_raise_for_request_errors
@@ -256,10 +363,10 @@ class ActivityWatchClient:
             proxies=self._proxies,
         )
 
-    def get_info(self):
+    def get_info(self, timeout: Optional[float] = None):
         """Returns a dict currently containing the keys 'hostname' and 'testing'."""
         endpoint = "info"
-        return self._get(endpoint).json()
+        return self._get(endpoint, timeout=timeout).json()
 
     #
     #   Event get/post requests
@@ -372,7 +479,10 @@ class ActivityWatchClient:
         """
 
         endpoint = f"buckets/{bucket_id}/heartbeat?pulsetime={pulsetime}"
-        _commit_interval = commit_interval or self.commit_interval
+        # 0 means "commit every merged heartbeat"; only None selects the default.
+        _commit_interval = (
+            commit_interval if commit_interval is not None else self.commit_interval
+        )
 
         if queued:
             self._warn_queue_before_connect()
@@ -452,6 +562,13 @@ class ActivityWatchClient:
             self._post(endpoint, data)
 
     def delete_bucket(self, bucket_id: str, force: bool = False):
+        """Delete a bucket and all its events.
+
+        ``force`` is kept for compatibility. It sends ``?force=1``, which
+        aw-server-rust and current aw-server (Python) accept and ignore.
+        Only older aw-server (Python) releases outside testing mode needed it
+        and rejected the delete with 401 without it.
+        """
         # Forget the registration first, so a reconnect during the DELETE does
         # not recreate the bucket.
         forgotten = self.request_queue.unregister_bucket(bucket_id)
@@ -494,17 +611,21 @@ class ActivityWatchClient:
         query: str,
         timeperiods: List[Tuple[datetime, datetime]],
         name: Optional[str] = None,
-        cache: bool = False,
+        cache: Optional[bool] = None,
     ) -> List[Any]:
         endpoint = "query/"
         params = {}  # type: Dict[str, Any]
+        if cache is not None:
+            # Send only when the caller chose; absent means the server default
+            # (cache on). Both servers accept boolean query strings; Rust does
+            # not accept 0/1.
+            params["cache"] = str(cache).lower()
         if cache:
             if not name:
                 raise Exception(
                     "You are not allowed to do caching without a query name"
                 )
             params["name"] = name
-            params["cache"] = int(cache)
 
         # Check that datetimes have timezone information
         for start, stop in timeperiods:
@@ -570,9 +691,21 @@ class ActivityWatchClient:
         sleep_time = 0.1
         while True:
             try:
-                self.get_info()
+                # Bound each probe by the time left: a proxy can hold a request
+                # open far longer than the caller's timeout.
+                self.get_info(timeout=max(deadline - monotonic(), 0.1))
                 return
-            except req.exceptions.ConnectionError:
+            except (
+                req.exceptions.ConnectionError,
+                req.exceptions.Timeout,
+                req.exceptions.HTTPError,
+            ) as e:
+                # A reverse proxy answers 502/503/504 until the backend is up;
+                # other HTTP errors will not fix themselves (aw-client#172).
+                if isinstance(e, req.exceptions.HTTPError):
+                    status = e.response.status_code if e.response is not None else None
+                    if status not in (502, 503, 504):
+                        raise
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise Exception(
@@ -658,10 +791,57 @@ class RequestQueue(threading.Thread):
                 if profile is not None
                 else ("-testing" if client.testing else "")
             )
-            persistqueue_path = os.path.join(
-                queued_dir,
-                f"{self.client.client_name}{suffix}.v{self.VERSION}.persistqueue",
+            legacy_name = (
+                f"{self.client.client_name}{suffix}.v{self.VERSION}.persistqueue"
             )
+            legacy_path = os.path.join(queued_dir, legacy_name)
+            default_port = 5666 if client.testing else 5600
+            # Older custom queue clients lack server_address; preserve their
+            # local-only contract. ActivityWatchClient always supplies it.
+            address = getattr(
+                client, "server_address", f"http://127.0.0.1:{default_port}"
+            )
+            destination = _queue_destination(address)
+            if destination == ("http", "127.0.0.1", default_port, ""):
+                # The sole compatibility owner of an unbound legacy backlog.
+                # Keep its path (no move/open-file race with old clients).
+                persistqueue_path = legacy_path
+                # Mark it before opening it, under the adoption lock, so a
+                # non-default client can never rename this live queue (see
+                # _adopt_legacy_queue).
+                try:
+                    with _legacy_queue_lock(legacy_path):
+                        with open(_default_owned_marker(legacy_path), "a"):
+                            pass
+                except OSError as e:
+                    logger.warning(
+                        "Could not mark legacy queue %s as owned by the default "
+                        "server (%s); a non-default client may adopt it",
+                        legacy_path,
+                        e,
+                    )
+            else:
+                destination_id = hashlib.sha256(
+                    json.dumps(destination).encode("utf-8")
+                ).hexdigest()
+                persistqueue_path = os.path.join(
+                    queued_dir,
+                    f"{self.client.client_name}{suffix}.v{self.VERSION}."
+                    f"destination-{destination_id}.persistqueue",
+                )
+                try:
+                    _adopt_legacy_queue(legacy_path, persistqueue_path)
+                except OSError as e:
+                    # The lock file or flock() can fail (e.g. another user owns
+                    # a 0600 lock file, or flock is unsupported on a network
+                    # home). Adoption is best-effort: log and leave the backlog
+                    # in place rather than failing to construct the client.
+                    logger.warning(
+                        "Could not adopt legacy queue %s for this server (%s); "
+                        "pending heartbeats stay in the legacy queue",
+                        legacy_path,
+                        e,
+                    )
 
         logger.debug(f"queue path '{persistqueue_path}'")
         self.persistqueue_path = persistqueue_path
@@ -683,8 +863,31 @@ class RequestQueue(threading.Thread):
         return self._current
 
     def _task_done(self) -> None:
-        self._current = None
-        self._persistqueue.task_done()
+        # Delivery is finished: retry only the local ack, independently of the
+        # server's availability. Always attempt the first ack after delivery;
+        # shutdown cancels retries and leaves a failed ack persisted.
+        failing = False
+        while True:
+            try:
+                self._persistqueue.task_done()
+            except (OSError, sqlite3.OperationalError) as e:
+                # Warn once per failure streak to avoid flooding logs every second.
+                if not failing:
+                    logger.warning(
+                        f"Failed to mark queued request done, will retry: {e}"
+                    )
+                    failing = True
+                else:
+                    logger.debug(
+                        f"Failed to mark queued request done (still failing): {e}"
+                    )
+                if self.wait(1):
+                    return
+            else:
+                if failing:
+                    logger.info("Marking queued request done succeeded again")
+                self._current = None
+                return
 
     @property
     def _registered_buckets(self) -> List[Bucket]:
