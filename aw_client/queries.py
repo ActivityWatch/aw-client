@@ -48,7 +48,9 @@ Read up on dataclass inheritance: https://stackoverflow.com/a/53085935/965332
 @dataclass
 class _QueryParamsDefaultsBase:
     bid_browsers: List[str] = field(default_factory=list)
-    classes: List[Tuple[List[str], dict]] = field(default_factory=list)
+    # None means "not set": fetch the classes from server settings.
+    # An explicit [] means "no categories" and is kept as-is.
+    classes: Optional[List[Tuple[List[str], dict]]] = None
     filter_classes: List[List[str]] = field(default_factory=list)
     filter_afk: bool = True
     include_audible: bool = True
@@ -122,7 +124,7 @@ def canonicalEvents(
     - ``exact_bucket_ids``: bucket IDs are exact, use ``query_bucket``
       directly instead of prefix-matching with ``find_bucket``.
     """
-    if not params.classes:
+    if params.classes is None:
         # if categories not explicitly set,
         # get categories from server settings
         params.classes = get_classes()
@@ -197,7 +199,8 @@ def canonicalEvents(
                 else ""
             ),
             # Categorize
-            f"events = categorize(events, {classes_str});" if params.classes else "",
+            # An explicit [] still runs categorize, so events read as Uncategorized
+            f"events = categorize(events, {classes_str});",
             # Filter out selected categories
             (
                 f'events = filter_keyvals(events, "$category", {cat_filter_str});'
@@ -245,8 +248,8 @@ def canonicalMultideviceEvents(host_params: Sequence[HostQueryParams]) -> str:
     if not host_params:
         return "events = [];\nnot_afk = [];"
 
-    classes = next((p.classes for p in host_params if p.classes), None)
-    if not classes:
+    classes = next((p.classes for p in host_params if p.classes is not None), None)
+    if classes is None:
         classes = get_classes()
 
     fragments = []
