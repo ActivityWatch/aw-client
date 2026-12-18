@@ -17,7 +17,7 @@ aw-client = "aw_client.cli:main"
 
 [tool.poetry.dependencies]
 python = "^3.8"
-aw-core = "^0.5.16"
+aw-core = ">=0.5.16,<0.7"
 requests = "*"
 persist-queue = "*"
 click = "^8.0"
