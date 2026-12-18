@@ -158,10 +158,10 @@ when they legitimately take longer than 10 seconds.
 
 `wait_for_start(timeout=10)` retries connection errors and timeouts until its
 startup budget expires. Each attempt uses at most half the remaining budget
-because Requests applies its timeout separately to connect and read. Once the
-budget is spent it makes at most one final probe, bounded by a 0.1-second floor
-(or the client-wide policy if smaller), so a server that came up during the last
-backoff interval is still detected. That final probe means the call can overrun
+because Requests applies its timeout separately to connect and read, but never
+less than a 0.1-second floor (or the client-wide policy if smaller). Once the
+budget is spent it makes at most one final probe with that floor, so a server
+that came up during the last backoff interval is still detected. That final probe means the call can overrun
 its budget by up to one floor timeout for connect plus one for read (about 0.2
 seconds with the default floor), plus scheduling overhead.
 

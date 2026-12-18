@@ -696,16 +696,15 @@ class ActivityWatchClient:
             remaining = deadline - monotonic()
             # Always attempt a probe, even once the budget is spent: the final
             # attempt is what detects a server that came up during the last
-            # backoff interval (aw-client#132). When the budget is exhausted the
-            # probe is bounded by a small floor instead of being skipped, so the
-            # call can overrun by one connect plus one read floor timeout
-            # (~0.2 s at the default). This is the documented contract in
-            # README "HTTP timeouts"; do not skip the probe to save the overrun.
-            if remaining > 0:
-                # Requests applies the scalar separately to connect and read.
-                probe_timeout = min(self.request_timeout, remaining / 2)
-            else:
-                probe_timeout = min(self.request_timeout, 0.1)
+            # backoff interval (aw-client#132). Every probe gets at least a
+            # small floor timeout, so a sliver of remaining budget cannot hand
+            # the last attempt a ~1 ms timeout that a just-started server
+            # cannot meet. The call can therefore overrun by one connect plus
+            # one read floor timeout (~0.2 s at the default). This is the
+            # documented contract in README "HTTP timeouts"; do not skip the
+            # probe or the floor to save the overrun.
+            # Requests applies the scalar separately to connect and read.
+            probe_timeout = min(self.request_timeout, max(remaining / 2, 0.1))
             try:
                 self.get_info(timeout=probe_timeout)
                 return
