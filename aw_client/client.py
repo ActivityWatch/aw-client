@@ -311,12 +311,18 @@ class ActivityWatchClient:
         return request_headers
 
     @always_raise_for_request_errors
-    def _get(self, endpoint: str, params: Optional[dict] = None) -> req.Response:
+    def _get(
+        self,
+        endpoint: str,
+        params: Optional[dict] = None,
+        timeout: Optional[float] = None,
+    ) -> req.Response:
         return req.get(
             self._url(endpoint),
             params=params,
             headers=self._headers(),
             proxies=self._proxies,
+            timeout=timeout,
         )
 
     @always_raise_for_request_errors
@@ -349,10 +355,10 @@ class ActivityWatchClient:
             proxies=self._proxies,
         )
 
-    def get_info(self):
+    def get_info(self, timeout: Optional[float] = None):
         """Returns a dict currently containing the keys 'hostname' and 'testing'."""
         endpoint = "info"
-        return self._get(endpoint).json()
+        return self._get(endpoint, timeout=timeout).json()
 
     #
     #   Event get/post requests
@@ -465,7 +471,10 @@ class ActivityWatchClient:
         """
 
         endpoint = f"buckets/{bucket_id}/heartbeat?pulsetime={pulsetime}"
-        _commit_interval = commit_interval or self.commit_interval
+        # 0 means "commit every merged heartbeat"; only None selects the default.
+        _commit_interval = (
+            commit_interval if commit_interval is not None else self.commit_interval
+        )
 
         if queued:
             self._warn_queue_before_connect()
@@ -572,17 +581,21 @@ class ActivityWatchClient:
         query: str,
         timeperiods: List[Tuple[datetime, datetime]],
         name: Optional[str] = None,
-        cache: bool = False,
+        cache: Optional[bool] = None,
     ) -> List[Any]:
         endpoint = "query/"
         params = {}  # type: Dict[str, Any]
+        if cache is not None:
+            # Send only when the caller chose; absent means the server default
+            # (cache on). Both servers accept boolean query strings; Rust does
+            # not accept 0/1.
+            params["cache"] = str(cache).lower()
         if cache:
             if not name:
                 raise Exception(
                     "You are not allowed to do caching without a query name"
                 )
             params["name"] = name
-            params["cache"] = int(cache)
 
         # Check that datetimes have timezone information
         for start, stop in timeperiods:
@@ -647,9 +660,21 @@ class ActivityWatchClient:
         sleep_time = 0.1
         while True:
             try:
-                self.get_info()
+                # Bound each probe by the time left: a proxy can hold a request
+                # open far longer than the caller's timeout.
+                self.get_info(timeout=max(deadline - monotonic(), 0.1))
                 return
-            except req.exceptions.ConnectionError:
+            except (
+                req.exceptions.ConnectionError,
+                req.exceptions.Timeout,
+                req.exceptions.HTTPError,
+            ) as e:
+                # A reverse proxy answers 502/503/504 until the backend is up;
+                # other HTTP errors will not fix themselves (aw-client#172).
+                if isinstance(e, req.exceptions.HTTPError):
+                    status = e.response.status_code if e.response is not None else None
+                    if status not in (502, 503, 504):
+                        raise
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise Exception(
@@ -810,8 +835,31 @@ class RequestQueue(threading.Thread):
         return self._current
 
     def _task_done(self) -> None:
-        self._current = None
-        self._persistqueue.task_done()
+        # Delivery is finished: retry only the local ack, independently of the
+        # server's availability. Always attempt the first ack after delivery;
+        # shutdown cancels retries and leaves a failed ack persisted.
+        failing = False
+        while True:
+            try:
+                self._persistqueue.task_done()
+            except (OSError, sqlite3.OperationalError) as e:
+                # Warn once per failure streak to avoid flooding logs every second.
+                if not failing:
+                    logger.warning(
+                        f"Failed to mark queued request done, will retry: {e}"
+                    )
+                    failing = True
+                else:
+                    logger.debug(
+                        f"Failed to mark queued request done (still failing): {e}"
+                    )
+                if self.wait(1):
+                    return
+            else:
+                if failing:
+                    logger.info("Marking queued request done succeeded again")
+                self._current = None
+                return
 
     def _create_buckets(self) -> None:
         for bucket in self._registered_buckets:
