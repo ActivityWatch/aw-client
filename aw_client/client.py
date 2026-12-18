@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import warnings
 from collections import deque, namedtuple
+from contextlib import contextmanager
 from datetime import datetime
 from time import monotonic, sleep
 from typing import (
@@ -22,6 +23,16 @@ from typing import (
     Union,
 )
 from urllib.parse import urlsplit
+
+try:  # POSIX advisory locking; absent on Windows.
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None  # type: ignore[assignment]
+
+# Typed as Any: typeshed only declares flock/LOCK_* on POSIX, so a direct
+# attribute access fails mypy when checking on Windows. The runtime path is
+# guarded by the None check below.
+fcntl: Any = _fcntl
 
 import persistqueue
 import requests as req
@@ -71,6 +82,96 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _queue_destination(address: str) -> Tuple[str, str, int, str]:
+    """Canonical HTTP destination, without credentials or filename-unsafe text.
+
+    Do not resolve DNS or merge different loopback names: those can route to
+    different virtual hosts. Preserve path case and escaping for proxy routes.
+    """
+    destination = urlsplit(address)
+    host = (destination.hostname or "").lower()
+    try:
+        host = ipaddress.ip_address(host).compressed
+    except ValueError:
+        # A DNS hostname has no IP spelling to compress; keep its lowercase form.
+        pass
+    port = destination.port
+    if port is None:
+        port = 443 if destination.scheme == "https" else 80
+    return destination.scheme.lower(), host, port, destination.path.rstrip("/")
+
+
+def _default_owned_marker(legacy_path: str) -> str:
+    return legacy_path + ".default-owned"
+
+
+@contextmanager
+def _legacy_queue_lock(legacy_path: str):
+    """Serialize adoption against the default client's ownership claim.
+
+    Without this, claiming the marker and adopting the directory are a
+    check-then-act race: a non-default client could pass the marker check just
+    before the default client creates the marker and opens the queue, then
+    rename a live SQLite directory out from under that open connection.
+    Advisory ``flock`` is POSIX-only; on Windows both sides still write the
+    marker before opening, which leaves only a microsecond-wide window.
+    """
+    if fcntl is None:
+        yield
+        return
+    fd = os.open(legacy_path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _adopt_legacy_queue(legacy_path: str, destination_path: str) -> None:
+    """Hand an unbound pre-upgrade queue to the first non-default destination.
+
+    Before destination-bound queues every destination shared the legacy queue,
+    so a client pointed at a custom host/port/profile server had its backlog
+    there. Rename (atomic, no copy) it to that destination's queue once, so a
+    backlog is neither stranded nor replayed to two servers. The default local
+    destination keeps the legacy path itself and never reaches this.
+
+    Once the default destination has opened the legacy path it is that
+    destination's live queue, not a pre-upgrade backlog, and it is marked as
+    such: never adopt a marked queue, or its pending local heartbeats would
+    be sent to another server. The check and rename run under the same lock the
+    default client takes while marking, so a live queue is never renamed.
+    """
+    with _legacy_queue_lock(legacy_path):
+        if (
+            not os.path.isdir(legacy_path)
+            or os.path.exists(destination_path)
+            or os.path.exists(_default_owned_marker(legacy_path))
+        ):
+            return
+        _rename_legacy_queue(legacy_path, destination_path)
+
+
+def _rename_legacy_queue(legacy_path: str, destination_path: str) -> None:
+    try:
+        os.rename(legacy_path, destination_path)
+    except OSError as e:
+        logger.warning(
+            "Could not adopt legacy queue %s for this server (%s); "
+            "pending heartbeats stay in the legacy queue",
+            legacy_path,
+            e,
+        )
+    else:
+        logger.info(
+            "Adopted legacy heartbeat queue %s for this server destination",
+            legacy_path,
+        )
 
 
 def _dt_is_tzaware(dt: datetime) -> bool:
@@ -662,10 +763,57 @@ class RequestQueue(threading.Thread):
                 if profile is not None
                 else ("-testing" if client.testing else "")
             )
-            persistqueue_path = os.path.join(
-                queued_dir,
-                f"{self.client.client_name}{suffix}.v{self.VERSION}.persistqueue",
+            legacy_name = (
+                f"{self.client.client_name}{suffix}.v{self.VERSION}.persistqueue"
             )
+            legacy_path = os.path.join(queued_dir, legacy_name)
+            default_port = 5666 if client.testing else 5600
+            # Older custom queue clients lack server_address; preserve their
+            # local-only contract. ActivityWatchClient always supplies it.
+            address = getattr(
+                client, "server_address", f"http://127.0.0.1:{default_port}"
+            )
+            destination = _queue_destination(address)
+            if destination == ("http", "127.0.0.1", default_port, ""):
+                # The sole compatibility owner of an unbound legacy backlog.
+                # Keep its path (no move/open-file race with old clients).
+                persistqueue_path = legacy_path
+                # Mark it before opening it, under the adoption lock, so a
+                # non-default client can never rename this live queue (see
+                # _adopt_legacy_queue).
+                try:
+                    with _legacy_queue_lock(legacy_path):
+                        with open(_default_owned_marker(legacy_path), "a"):
+                            pass
+                except OSError as e:
+                    logger.warning(
+                        "Could not mark legacy queue %s as owned by the default "
+                        "server (%s); a non-default client may adopt it",
+                        legacy_path,
+                        e,
+                    )
+            else:
+                destination_id = hashlib.sha256(
+                    json.dumps(destination).encode("utf-8")
+                ).hexdigest()
+                persistqueue_path = os.path.join(
+                    queued_dir,
+                    f"{self.client.client_name}{suffix}.v{self.VERSION}."
+                    f"destination-{destination_id}.persistqueue",
+                )
+                try:
+                    _adopt_legacy_queue(legacy_path, persistqueue_path)
+                except OSError as e:
+                    # The lock file or flock() can fail (e.g. another user owns
+                    # a 0600 lock file, or flock is unsupported on a network
+                    # home). Adoption is best-effort: log and leave the backlog
+                    # in place rather than failing to construct the client.
+                    logger.warning(
+                        "Could not adopt legacy queue %s for this server (%s); "
+                        "pending heartbeats stay in the legacy queue",
+                        legacy_path,
+                        e,
+                    )
 
         logger.debug(f"queue path '{persistqueue_path}'")
         self.persistqueue_path = persistqueue_path
