@@ -45,7 +45,11 @@ commit_interval = 5
 
 
 def load_config():
-    return load_config_toml("aw-client", default_config)
+    try:
+        return load_config_toml("aw-client", default_config)
+    except FileExistsError:
+        # aw-core <= 0.5.18 can lose a race creating the shared config dir.
+        return load_config_toml("aw-client", default_config)
 
 
 # Directory resolution must match the server, which writes the files we read
