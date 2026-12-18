@@ -4,7 +4,7 @@ import time
 import warnings
 from random import random
 from datetime import datetime, timedelta, timezone
-from requests.exceptions import HTTPError
+from requests.exceptions import HTTPError, ReadTimeout
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
 import pytest
@@ -254,9 +254,11 @@ def test_wait_for_start_raises_at_timeout(monkeypatch):
     client, clock, attempts = _client_with_server_starting_at(monkeypatch, 11)
     with pytest.raises(Exception, match="did not start in time"):
         client.wait_for_start(timeout=10)
-    # Never sleeps past the deadline, and makes a final attempt right at it
+    # Never sleeps past the deadline; the last probe runs at the deadline itself
+    # (aw-client#132) and is bounded by the 0.1 s floor.
     assert clock.now == pytest.approx(10)
-    assert attempts[-1] == pytest.approx(10)
+    assert attempts[-1] == pytest.approx(10, abs=1e-6)
+    assert attempts[-2] < 10
 
 
 def _http_error(status):
@@ -303,7 +305,6 @@ def test_wait_for_start_does_not_retry_client_errors(monkeypatch):
 
 def test_wait_for_start_bounds_each_probe_by_the_time_left(monkeypatch):
     """A slow proxy response must not hold wait_for_start past its timeout."""
-    from requests.exceptions import ReadTimeout
 
     clock = FakeClock()
     monkeypatch.setattr(client_module, "monotonic", clock.monotonic)
@@ -313,7 +314,11 @@ def test_wait_for_start_bounds_each_probe_by_the_time_left(monkeypatch):
 
     def fake_get_info(timeout=None):
         timeouts.append(timeout)
-        assert timeout is not None and timeout <= 10 - clock.now + 1e-9
+        remaining = 10 - clock.now
+        assert timeout is not None
+        # Each probe is bounded by the time left, but never below the 0.1 s
+        # floor, which is also what the post-deadline probe gets (aw-client#132).
+        assert timeout <= max(remaining, 0.1) + 1e-9
         clock.now += timeout  # the request hangs until its own timeout
         raise ReadTimeout("slow proxy")
 
@@ -321,6 +326,35 @@ def test_wait_for_start_bounds_each_probe_by_the_time_left(monkeypatch):
     with pytest.raises(Exception, match="did not start in time"):
         client.wait_for_start(timeout=10)
     assert clock.now <= 10.1 + 1e-9
+
+
+def test_wait_for_start_last_probe_keeps_the_floor_when_a_sliver_remains(monkeypatch):
+    """A sliver of budget must not hand the final probe a ~1 ms timeout.
+
+    Backoff sleeps 0.1, 0.2 and 0.4 s, leaving 0.002 s of a 0.702 s budget. The
+    probe used to get 0.001 s; a failed Requests call spends connect plus read
+    (2 x timeout), so the budget ended and the call raised before the 0.1 s
+    floor probe could detect a server that needs 50 ms to answer.
+    """
+    clock = FakeClock()
+    monkeypatch.setattr(client_module, "monotonic", clock.monotonic)
+    monkeypatch.setattr(client_module, "sleep", clock.sleep)
+    client = ActivityWatchClient("aw-test-client", testing=True)
+    seen = []
+
+    def fake_get_info(timeout=None):
+        seen.append(timeout)
+        if len(seen) <= 3:
+            raise RequestsConnectionError("server not up yet")
+        if timeout < 0.05:  # server is up but needs 50 ms to answer
+            clock.now += 2 * timeout  # connect + read, as Requests applies it
+            raise ReadTimeout("timed out before the server answered")
+        return {"hostname": "test-host"}
+
+    monkeypatch.setattr(client, "get_info", fake_get_info)
+    client.wait_for_start(timeout=0.702)
+    assert len(seen) == 4
+    assert seen[-1] >= 0.1 - 1e-9
 
 
 def test_queued_heartbeat_commit_interval_zero_commits_every_merge():
