@@ -328,7 +328,7 @@ def test_queued_heartbeat_commits_less_often_while_server_is_away():
     client, sent = _client_with_flaky_queue([True] * 100)
     client.commit_interval = 10
     client.request_queue.connected = False
-    for t in range(0, 61, 5):
+    for t in range(0, 56, 5):
         client.heartbeat("b", _event(t, {"a": 1}), pulsetime=10, queued=True)
     assert sent == []
 
@@ -341,19 +341,19 @@ def test_queued_heartbeat_commits_less_often_while_server_is_away():
 
 
 def test_disconnect_queues_the_heartbeats_held_while_the_server_is_away():
-    """The longer offline interval must not cost a shutdown the held minutes."""
+    """The longer offline interval must not cost a shutdown what is held."""
     client, sent = _client_with_flaky_queue([True] * 5)
     client.request_queue.connected = False
     client.request_queue.stop = lambda: None  # type: ignore
     client.request_queue.join = lambda: None  # type: ignore
-    for t in range(0, 61, 5):
+    for t in range(0, 56, 5):
         client.heartbeat("b", _event(t, {"a": 1}), pulsetime=10, queued=True)
     assert sent == []
 
     client.disconnect()
 
     assert len(sent) == 1
-    assert sent[0]["duration"] == 60
+    assert sent[0]["duration"] == 55
     assert client.last_heartbeat == {}
 
 

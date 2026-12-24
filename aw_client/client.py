@@ -44,8 +44,10 @@ from .singleinstance import SingleInstance
 _MAX_UNQUEUED_HEARTBEATS = 1000
 # Default commit interval while the server is away. Every commit becomes one
 # queued request that is replayed when the server returns, so committing every
-# few seconds turns days away into hours of catching up.
-_OFFLINE_COMMIT_INTERVAL = 300.0
+# few seconds turns days away into hours of catching up. This is also the most a
+# watcher loses when it is stopped without disconnect() (e.g. SIGTERM), so keep
+# it short.
+_OFFLINE_COMMIT_INTERVAL = 60.0
 
 # FIXME: This line is probably badly placed
 logging.getLogger("requests").setLevel(logging.WARNING)
