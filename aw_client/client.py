@@ -985,10 +985,14 @@ class RequestQueue(threading.Thread):
             self.wait(0.2)  # seconds to wait before re-polling the empty queue
             return
 
+        # Custom queue clients (no ActivityWatchClient base) may lack the
+        # watcher limit and a `timeout` parameter; call them as before.
+        timeout = getattr(self.client, "_watcher_timeout", None)
         try:
-            self.client._post(
-                request.endpoint, request.data, timeout=self.client._watcher_timeout
-            )
+            if timeout is None:
+                self.client._post(request.endpoint, request.data)
+            else:
+                self.client._post(request.endpoint, request.data, timeout=timeout)
         except (req.exceptions.ConnectionError, req.exceptions.Timeout):
             # Triggered by:
             #   - server not running (connection refused)
