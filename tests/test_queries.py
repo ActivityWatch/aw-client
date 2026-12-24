@@ -452,6 +452,49 @@ def test_audible_browser_counts_as_active(datastore):
     assert _minutes(events) == pytest.approx(60)
 
 
+@pytest.mark.parametrize("audible,expected_seconds", [(False, 600), (True, 3600)])
+def test_full_desktop_browser_events_are_filtered_by_afk(
+    datastore, audible, expected_seconds
+):
+    """Browser time is clipped to not-afk, which audible tabs extend first."""
+    _insert(
+        datastore,
+        "aw-watcher-window_desk",
+        "currentwindow",
+        "desk",
+        [(0, 60, {"app": "Google Chrome", "title": "page"})],
+    )
+    _insert(
+        datastore,
+        "aw-watcher-afk_desk",
+        "afkstatus",
+        "desk",
+        [(0, 10, {"status": "not-afk"}), (10, 60, {"status": "afk"})],
+    )
+    _insert(
+        datastore,
+        "aw-watcher-web-chrome_desk",
+        "web.tab.current",
+        "desk",
+        [(0, 60, {"url": "https://example.com/a", "audible": audible})],
+    )
+    params = DesktopQueryParams(
+        bid_window="aw-watcher-window_desk",
+        bid_afk="aw-watcher-afk_desk",
+        bid_browsers=["aw-watcher-web-chrome_desk"],
+        classes=CLASSES,
+    )
+    result = query2.query(
+        "test", fullDesktopQuery(params), _t(-60), _t(24 * 60), datastore
+    )
+    expected = timedelta(seconds=expected_seconds)
+    assert result["window"]["duration"] == expected
+    assert result["browser"]["duration"] == expected
+    for key in ("urls", "domains"):
+        assert [event["duration"] for event in result["browser"][key]] == [expected]
+    assert result["browser"]["urls"][0]["data"]["url"] == "https://example.com/a"
+
+
 def test_browser_bucket_not_matched_by_hostname():
     buckets = [
         "aw-watcher-web-firefox_chrome-box",
