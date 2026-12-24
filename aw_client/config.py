@@ -172,11 +172,37 @@ def rust_server_config_candidates(profile: str) -> List[Tuple[str, int]]:
     ]
 
 
+def python_server_config_candidates(profile: str) -> List[Tuple[str, str, int]]:
+    """Ordered ``(file, section, default port)`` to read for ``aw-server``.
+
+    Same roots and order as ``rust_server_config_candidates``. An isolated root
+    has a plain ``[server]`` section; testing in the shared root has
+    ``[server-testing]``.
+    """
+
+    def path(appname: str) -> str:
+        return os.path.join(_user_config_dir(appname), "aw-server", "aw-server.toml")
+
+    if profile == TESTING_PROFILE:
+        testing_new = (path(_TESTING_APPNAME), "server", 5666)
+        testing_legacy = (path(_DEFAULT_APPNAME), "server-testing", 5666)
+        if using_legacy_testing_root():
+            return [testing_legacy, testing_new]
+        return [testing_new, testing_legacy]
+    if profile == DEFAULT_PROFILE or not profile:
+        return [(path(_DEFAULT_APPNAME), "server", 5600)]
+    return [(path(f"{_DEFAULT_APPNAME}-{profile}"), "server", 5600)]
+
+
 def load_local_server_api_key(
     host: str,
     port: Union[int, str],
     profile: Optional[str] = None,
 ) -> Optional[str]:
+    """API key from the config of the local server on ``port``, if it has one.
+
+    Reads the config of aw-server-rust first, then that of aw-server.
+    """
     if host not in {"127.0.0.1", "localhost", "::1"}:
         return None
 
@@ -188,24 +214,29 @@ def load_local_server_api_key(
     if profile is None:
         profile = profile_from_env(False)
 
-    for config_path, default_port in rust_server_config_candidates(profile):
+    # aw-server-rust has its settings at the top level, aw-server in a section.
+    candidates: List[Tuple[str, Optional[str], int]] = [
+        (path, None, default_port)
+        for path, default_port in rust_server_config_candidates(profile)
+    ]
+    candidates.extend(python_server_config_candidates(profile))
+
+    for config_path, section, default_port in candidates:
         if not os.path.isfile(config_path):
             continue
 
         try:
             with open(config_path, encoding="utf-8") as f:
                 config = tomlkit.parse(f.read())
-            configured_port = int(str(config.get("port", default_port)))
+            server_config = config if section is None else config.get(section, {})
+            configured_port = int(str(server_config.get("port", default_port)))
             if configured_port != requested_port:
                 continue
 
-            auth_config = config.get("auth", {})
-            api_key = auth_config.get("api_key")
+            api_key = server_config.get("auth", {}).get("api_key")
             if api_key:
                 return str(api_key)
         except Exception as e:
-            logger.warning(
-                "Failed to read aw-server-rust config %s: %s", config_path, e
-            )
+            logger.warning("Failed to read server config %s: %s", config_path, e)
 
     return None
