@@ -1,3 +1,4 @@
+import base64
 import functools
 import hashlib
 import ipaddress
@@ -82,6 +83,25 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _basic_auth_header(server_config: Any) -> Optional[str]:
+    """``Authorization`` value for ``auth_user``/``auth_password``, or None if unset.
+
+    For a server behind a reverse proxy that asks for a login (nginx
+    ``auth_basic``). An empty password is a password; a missing one is an error.
+    """
+    user = server_config.get("auth_user")
+    password = server_config.get("auth_password")
+    if user is None and password is None:
+        return None
+    if not user or password is None:
+        raise ValueError("auth_user and auth_password must be set together")
+    user, password = str(user), str(password)
+    if ":" in user:
+        raise ValueError("auth_user must not contain ':'")
+    token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+    return f"Basic {token}"
 
 
 def _queue_destination(address: str) -> Tuple[str, str, int, str]:
@@ -273,6 +293,22 @@ class ActivityWatchClient:
         self.server_api_key = load_local_server_api_key(
             str(server_host), server_port, profile=resolved
         )
+        self._basic_auth = _basic_auth_header(server_config)
+        if self._basic_auth and self.server_api_key:
+            # Both go in the Authorization header, so only one can be sent.
+            raise ValueError(
+                "auth_user/auth_password are set, but the server at "
+                f"{server_host}:{server_port} has an API key: use one or the other"
+            )
+        if (
+            self._basic_auth
+            and urlsplit(self.server_address).scheme != "https"
+            and not _is_loopback_host(server_host)
+        ):
+            logger.warning(
+                "auth_password is sent unencrypted over http to %s; use an https baseurl",
+                server_host,
+            )
         # A local server must never be reached through a system proxy: NO_PROXY
         # often lists "localhost" but not "127.0.0.1", which sends every request
         # to the proxy and fails (#41). Remote servers keep honoring the env.
@@ -308,6 +344,8 @@ class ActivityWatchClient:
         request_headers = dict(headers or {})
         if self.server_api_key:
             request_headers.setdefault("Authorization", f"Bearer {self.server_api_key}")
+        elif self._basic_auth:
+            request_headers.setdefault("Authorization", self._basic_auth)
         return request_headers
 
     @always_raise_for_request_errors

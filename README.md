@@ -94,6 +94,25 @@ Local API-key discovery and proxy bypass use the configured URL's actual host
 and port, not the default loopback address. Remote URLs do not receive a key
 read from the local server configuration.
 
+## Server behind a login
+
+If the server sits behind a reverse proxy that asks for a username and password
+(for example nginx `auth_basic`), set them in the same `[server]` section:
+
+```toml
+[server]
+baseurl = "https://aw.example.com/activitywatch"
+auth_user = "alice"
+auth_password = "secret"
+```
+
+Every request then carries `Authorization: Basic ...`, so every watcher and
+script built on aw-client can reach the server. Set both or neither; an empty
+password is allowed. A login cannot be combined with the local server's API
+key, since both use the `Authorization` header. The password is readable by
+anyone who can read this file, and over plain `http` to another machine it
+crosses the network unencrypted: use an `https` baseurl there.
+
 ## Desktop-query browser buckets
 
 `fullDesktopQuery` recognizes dedicated `aw-watcher-web-chromium`, `-arc`,
