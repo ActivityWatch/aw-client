@@ -9,6 +9,8 @@ This is deliberately *not* a bucket dump -- it reuses the same categorizing
 are already the "what was actually happening" view rather than every raw
 watcher heartbeat, which is what a downstream sequence-clustering or
 process-mining tool actually wants as input.
+
+Note that the file contains all window titles as plain text.
 """
 
 import argparse
@@ -20,16 +22,16 @@ from typing import Any
 
 import iso8601
 from aw_client import ActivityWatchClient
-from aw_client.classes import default_classes
+from aw_client.classes import default_classes, get_classes
 from aw_client.queries import DesktopQueryParams, canonicalEvents
 
 
-def build_query(hostname: str) -> str:
+def build_query(hostname: str, classes: Any = default_classes) -> str:
     canonicalQuery = canonicalEvents(
         DesktopQueryParams(
             bid_window=f"aw-watcher-window_{hostname}",
             bid_afk=f"aw-watcher-afk_{hostname}",
-            classes=default_classes,
+            classes=classes,
         )
     )
     return f"""
@@ -83,7 +85,8 @@ def main() -> None:
 
     aw = ActivityWatchClient(client_name="export_for_workflow_mining")
     print(f"Querying the last {args.days} day(s) of events for host '{args.hostname}'...")
-    query = build_query(args.hostname)
+    # The categories the user has set up, or the default ones
+    query = build_query(args.hostname, get_classes(aw))
     data = aw.query(query, [(since, now)])
 
     events = serialize_events(data[0]["events"])

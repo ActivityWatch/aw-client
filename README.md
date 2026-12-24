@@ -57,6 +57,86 @@ Commands:
 ```
 
 
+## Server URL configuration
+
+To connect through an HTTPS reverse proxy, set `baseurl` in the `[server]`
+section of your `aw-client` configuration file:
+
+```toml
+[server]
+baseurl = "https://aw.example.com/activitywatch"
+```
+
+Use the URL prefix **before** `/api/0`; a path prefix and a trailing slash are
+supported. Only HTTP(S) URLs without embedded credentials, a query or a fragment
+are accepted. TLS certificate verification remains enabled.
+
+`baseurl` takes precedence over configured `hostname`/`port` and the constructor's
+`protocol`. An explicitly passed `host` or `port` (including CLI `--host`/`--port`)
+opts out of `baseurl` and uses the existing protocol/host/port behavior. An absent
+or empty `baseurl` preserves that behavior too. A profile is an isolated instance
+with its own configuration directory, so set `baseurl` in the `[server]` section of
+that profile's own `aw-client.toml` (for example
+`~/.config/activitywatch-research/aw-client/aw-client.toml`). No
+`[server-<profile>]` section is needed, with one exception.
+
+The `testing` profile: the built-in configuration already defines
+`[server-testing]`, and that section wins over `[server]`. So with
+`--testing` (an alias for `--profile testing`), set `baseurl` in
+`[server-testing]` of the testing profile's own `aw-client.toml`:
+
+```toml
+[server-testing]
+baseurl = "https://aw-testing.example.com/activitywatch"
+```
+
+Local API-key discovery and proxy bypass use the configured URL's actual host
+and port, not the default loopback address. Remote URLs do not receive a key
+read from the local server configuration.
+
+## Desktop-query browser buckets
+
+`fullDesktopQuery` recognizes dedicated `aw-watcher-web-chromium`, `-arc`,
+`-dia` and `-helium` watcher IDs as well as the existing browser types, with
+normal hostname or `-synced-from-<host>` suffixes. Matching is exact on the
+watcher part, so a browser name in the hostname does not select that browser.
+
+Chromium, Arc, Dia, Helium and Brave can also use the generic Chrome extension
+bucket. For each fork, a dedicated bucket explicitly supplied in `bid_browsers`
+takes precedence over the Chrome bucket, regardless of list order. This is
+bucket-presence precedence, not gap filling: if the dedicated bucket has no
+events for an interval, the generic bucket is not used for that fork during
+that interval. As before, the first supplied bucket for each browser is used;
+callers must select the appropriate host's buckets.
+
+## Persistent heartbeat queues and server destinations
+
+Pending heartbeats are isolated by client name, profile and effective server
+URL (scheme, hostname, port and reverse-proxy path prefix). URL host casing,
+implicit default ports and a trailing slash do not create a second queue.
+Different hostnames are kept separate even when DNS resolves them to the same
+machine; path case and escaping are preserved. Non-default destination names
+use a SHA-256 digest, not a raw URL or credentials.
+
+For compatibility, the default local destination (`http://127.0.0.1:5600`, port
+`5666` for the testing profile, no path prefix) keeps using the pre-upgrade
+queue directory. Before this change every destination shared that one queue, so
+the first client started for any other destination (a `localhost` hostname, a
+custom port, `baseurl` or named profile server) adopts the old backlog once, by
+renaming the directory to its own queue; nothing is copied, so the backlog is
+never replayed to two servers, and later starts reuse it. The old queue records
+no destination, so adoption goes to whichever non-default server starts first,
+which matches where a shared queue would have been drained before. Adoption and
+the default client's ownership marker are serialized by a lock file, so a live
+queue is never renamed out from under an open connection. If the rename fails
+(for example a permissions error) a warning is logged and the backlog stays in
+the old directory. An explicit `RequestQueue(..., persistqueue_path=...)`
+remains caller-owned, including responsibility for destination isolation.
+
+Do not run an old client release against the same queue directories while
+retargeting servers: old versions do not enforce this destination boundary.
+This change does not alter queue payloads, retry/drop policy or dispatch order.
+
 ## Debugging
 
 * Run python with `LOG_LEVEL=debug` to get additional debugging output
@@ -73,3 +153,5 @@ The [`examples/`](examples/) directory contains a couple of example scripts, inc
  - [`merge_buckets.py`](examples/merge_buckets.py) - merges two buckets with non-intersecting events by moving all events from one into the other.
  - [`redact_sensitive.py`](examples/redact_sensitive.py) - redact sensitive events.
  - [`export_for_workflow_mining.py`](examples/export_for_workflow_mining.py) - exports canonical, categorized events to a flat JSON file (timestamp/duration/data per event) for use with external process-mining or workflow-discovery tools.
+
+`load_dataframe.py` also handles empty query results, exporting a header-only CSV when requested.
