@@ -22,6 +22,10 @@ def config(monkeypatch, tmp_path):
         client_module, "load_local_server_api_key", lambda *a, **kw: None
     )
     monkeypatch.delenv("AW_PROFILE", raising=False)
+    # Keep the developer's own ~/.netrc out of the prepared requests.
+    netrc = tmp_path / "empty-netrc"
+    netrc.write_text("")
+    monkeypatch.setenv("NETRC", str(netrc))
     return config
 
 
