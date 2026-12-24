@@ -85,6 +85,21 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+class _BasicAuth(req.auth.AuthBase):
+    """Send a fixed ``Authorization: Basic`` value.
+
+    Passed as ``auth=`` so Requests does not replace it with a ``~/.netrc``
+    entry for the same host, which it does for a header set by hand.
+    """
+
+    def __init__(self, value: str):
+        self.value = value
+
+    def __call__(self, r):
+        r.headers["Authorization"] = self.value
+        return r
+
+
 def _basic_auth_header(server_config: Any) -> Optional[str]:
     """``Authorization`` value for ``auth_user``/``auth_password``, or None if unset.
 
@@ -294,6 +309,25 @@ class ActivityWatchClient:
             str(server_host), server_port, profile=resolved
         )
         self._basic_auth = _basic_auth_header(server_config)
+        if self._basic_auth:
+            # The login belongs to the server configured next to it. A host or
+            # port given by the caller can select another server, which must
+            # not receive the password.
+            if baseurl:
+                login_for_destination = use_baseurl
+            else:
+                login_for_destination = str(server_host) == str(
+                    server_config.get("hostname", _config["server"]["hostname"])
+                ) and str(server_port) == str(
+                    server_config.get("port", _config["server"]["port"])
+                )
+            if not login_for_destination:
+                logger.warning(
+                    "Not sending the auth_user/auth_password from aw-client.toml "
+                    "to %s: it is for the configured server, not this one",
+                    self.server_address,
+                )
+                self._basic_auth = None
         if self._basic_auth and self.server_api_key:
             # Both go in the Authorization header, so only one can be sent.
             raise ValueError(
@@ -344,9 +378,12 @@ class ActivityWatchClient:
         request_headers = dict(headers or {})
         if self.server_api_key:
             request_headers.setdefault("Authorization", f"Bearer {self.server_api_key}")
-        elif self._basic_auth:
-            request_headers.setdefault("Authorization", self._basic_auth)
         return request_headers
+
+    def _auth(self) -> Optional[req.auth.AuthBase]:
+        if self._basic_auth and not self.server_api_key:
+            return _BasicAuth(self._basic_auth)
+        return None
 
     @always_raise_for_request_errors
     def _get(
@@ -360,6 +397,7 @@ class ActivityWatchClient:
             params=params,
             headers=self._headers(),
             proxies=self._proxies,
+            auth=self._auth(),
             timeout=timeout,
         )
 
@@ -379,6 +417,7 @@ class ActivityWatchClient:
             headers=headers,
             params=params,
             proxies=self._proxies,
+            auth=self._auth(),
         )
 
     @always_raise_for_request_errors
@@ -391,6 +430,7 @@ class ActivityWatchClient:
             data=json.dumps(data),
             headers=headers,
             proxies=self._proxies,
+            auth=self._auth(),
         )
 
     def get_info(self, timeout: Optional[float] = None):

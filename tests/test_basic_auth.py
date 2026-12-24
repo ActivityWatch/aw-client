@@ -36,50 +36,93 @@ def _response(body: bytes) -> Any:
     return response
 
 
+def _sent_authorization(client, monkeypatch, method: str = "get") -> Any:
+    """Authorization header of the request Requests really prepares and sends."""
+    sent: Dict[str, Any] = {}
+
+    def send(session, request, **kwargs):
+        sent["headers"] = request.headers
+        return _response(b"{}")
+
+    monkeypatch.setattr(client_module.req.Session, "send", send)
+    if method == "get":
+        client._get("info")
+    elif method == "post":
+        client._post("buckets/b", {})
+    else:
+        client._delete("buckets/b")
+    return sent["headers"].get("Authorization")
+
+
 def test_login_is_sent_on_get_post_and_delete(config, monkeypatch):
     config["server"]["baseurl"] = "https://aw.example.com"
     config["server"]["auth_user"] = "alice"
     config["server"]["auth_password"] = "s3cr:et"
-    sent: Dict[str, Any] = {}
-
-    def fake(method):
-        def call(url, **kwargs):
-            sent[method] = kwargs["headers"]
-            return _response(b"{}")
-
-        return call
-
-    for method in ("get", "post", "delete"):
-        monkeypatch.setattr(client_module.req, method, fake(method))
     client = ActivityWatchClient("auth-test")
-    client._get("info")
-    client._post("buckets/b", {})
-    client._delete("buckets/b")
     expected = _basic("alice", "s3cr:et")
-    assert {m: h["Authorization"] for m, h in sent.items()} == {
-        "get": expected,
-        "post": expected,
-        "delete": expected,
-    }
-    assert sent["post"]["Content-type"] == "application/json"
+    for method in ("get", "post", "delete"):
+        assert _sent_authorization(client, monkeypatch, method) == expected
 
 
-def test_no_login_configured_sends_no_header(config):
-    assert ActivityWatchClient("auth-test")._headers() == {}
+def test_netrc_does_not_replace_the_login(config, monkeypatch, tmp_path):
+    netrc = tmp_path / "netrc"
+    netrc.write_text("machine aw.example.com login other password other-pw\n")
+    netrc.chmod(0o600)
+    monkeypatch.setenv("NETRC", str(netrc))
+    config["server"]["baseurl"] = "https://aw.example.com"
+    config["server"]["auth_user"] = "alice"
+    config["server"]["auth_password"] = "secret"
+    client = ActivityWatchClient("auth-test")
+    assert _sent_authorization(client, monkeypatch) == _basic("alice", "secret")
 
 
-def test_empty_password_is_a_password(config):
+@pytest.mark.parametrize(
+    "override",
+    [{"host": "other.example.com"}, {"port": 5666}],
+)
+def test_login_is_not_sent_to_an_overridden_server(config, monkeypatch, override):
+    config["server"]["auth_user"] = "alice"
+    config["server"]["auth_password"] = "secret"
+    client = ActivityWatchClient("auth-test", **override)
+    assert _sent_authorization(client, monkeypatch) is None
+
+
+def test_login_for_baseurl_is_not_sent_when_host_is_overridden(config, monkeypatch):
+    config["server"]["baseurl"] = "https://aw.example.com"
+    config["server"]["auth_user"] = "alice"
+    config["server"]["auth_password"] = "secret"
+    client = ActivityWatchClient("auth-test", host="aw.example.com", port=443)
+    assert _sent_authorization(client, monkeypatch) is None
+
+
+def test_override_equal_to_configured_server_keeps_login(config, monkeypatch):
+    config["server"]["auth_user"] = "alice"
+    config["server"]["auth_password"] = "secret"
+    client = ActivityWatchClient(
+        "auth-test",
+        host=config["server"]["hostname"],
+        port=int(config["server"]["port"]),
+    )
+    assert _sent_authorization(client, monkeypatch) == _basic("alice", "secret")
+
+
+def test_no_login_configured_sends_no_header(config, monkeypatch):
+    client = ActivityWatchClient("auth-test")
+    assert _sent_authorization(client, monkeypatch) is None
+
+
+def test_empty_password_is_a_password(config, monkeypatch):
     config["server"]["auth_user"] = "alice"
     config["server"]["auth_password"] = ""
     client = ActivityWatchClient("auth-test")
-    assert client._headers()["Authorization"] == _basic("alice", "")
+    assert _sent_authorization(client, monkeypatch) == _basic("alice", "")
 
 
-def test_non_ascii_login_is_utf8(config):
+def test_non_ascii_login_is_utf8(config, monkeypatch):
     config["server"]["auth_user"] = "åsa"
     config["server"]["auth_password"] = "lösen"
     client = ActivityWatchClient("auth-test")
-    token = client._headers()["Authorization"].split(" ", 1)[1]
+    token = _sent_authorization(client, monkeypatch).split(" ", 1)[1]
     assert base64.b64decode(token).decode("utf-8") == "åsa:lösen"
 
 
@@ -108,22 +151,26 @@ def test_login_and_api_key_together_are_refused(config, monkeypatch):
         ActivityWatchClient("auth-test")
 
 
-def test_profile_section_carries_its_own_login(config):
+def test_profile_section_carries_its_own_login(config, monkeypatch):
     config["server"]["auth_user"] = "default-user"
     config["server"]["auth_password"] = "default-pw"
     config["server-testing"]["auth_user"] = "testing-user"
     config["server-testing"]["auth_password"] = "testing-pw"
     client = ActivityWatchClient("auth-test", testing=True)
-    assert client._headers()["Authorization"] == _basic("testing-user", "testing-pw")
+    assert _sent_authorization(client, monkeypatch) == _basic(
+        "testing-user", "testing-pw"
+    )
 
 
 def test_plain_http_to_remote_host_warns(config, caplog):
     config["server"]["auth_user"] = "alice"
     config["server"]["auth_password"] = "secret"
+    config["server"]["hostname"] = "aw.example.com"
     with caplog.at_level(logging.WARNING, logger=client_module.logger.name):
-        ActivityWatchClient("auth-test", host="aw.example.com")
+        ActivityWatchClient("auth-test")
     assert "unencrypted" in caplog.text
     caplog.clear()
+    config["server"]["hostname"] = "127.0.0.1"
     with caplog.at_level(logging.WARNING, logger=client_module.logger.name):
-        ActivityWatchClient("auth-test", host="127.0.0.1")
+        ActivityWatchClient("auth-test")
     assert "unencrypted" not in caplog.text
