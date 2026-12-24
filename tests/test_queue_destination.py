@@ -33,7 +33,7 @@ def test_other_destination_cannot_dispatch_persisted_payload(config, monkeypatch
     assert first.request_queue.add_request(ENDPOINT, PAYLOAD)
     second = ActivityWatchClient("queue-test", port=15602)
     posts = []
-    monkeypatch.setattr(second, "_post", lambda *args: posts.append(args))
+    monkeypatch.setattr(second, "_post", lambda *args, **kwargs: posts.append(args))
     monkeypatch.setattr(second.request_queue, "wait", lambda *args: None)
     second.request_queue._dispatch_request()
     assert posts == [], "server B must not receive server A's pending private events"

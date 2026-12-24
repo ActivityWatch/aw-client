@@ -139,44 +139,24 @@ This change does not alter queue payloads, retry/drop policy or dispatch order.
 
 ## HTTP timeouts
 
-All HTTP verbs use a finite **10-second connect/read inactivity timeout** by
-default. Set `ActivityWatchClient(..., request_timeout=30)` to change the
-client-wide policy, including queued heartbeats and bucket registration.
-The CLI exposes the same policy as `aw-client --request-timeout 120 query ...`.
-This replaces previously unbounded HTTP waits; callers of large event reads,
-bulk inserts, or CLI reports may need a larger policy on slow servers.
-Values must be positive and finite. A timeout raises `requests.Timeout`;
-queued heartbeat timeouts retain the pending SQLite request for replay.
+A watcher doesn't wait for ever on a server that accepts a request and never
+answers: queued heartbeats, bucket creation and `get_info` give up after 10 seconds
+without a byte. The heartbeat stays in the queue on disk and is sent again later.
 
-`get_info`, `query`, `import_bucket`, `export_bucket` and `export_all` accept a
-keyword-only `timeout=` override, for example `client.export_all(timeout=120)`.
-`None` means use the client's policy, **not** disable timeouts. A long operation's
-override does not change the queue's policy. Operations without an override
-(`get_events`, `get_eventcount`, `insert_events`, `delete_events`, `get_setting`,
-`set_setting`, non-queued `heartbeat`) use the client-wide policy, so raise it
-when they legitimately take longer than 10 seconds.
+All other calls (queries, exports, reading and inserting events) have no limit
+unless you set one:
 
-`wait_for_start(timeout=10)` retries connection errors and timeouts until its
-startup budget expires. Each attempt uses at most half the remaining budget
-because Requests applies its timeout separately to connect and read, but never
-less than a 0.1-second floor (or the client-wide policy if smaller). Once the
-budget is spent it makes at most one final probe with that floor, so a server
-that came up during the last backoff interval is still detected. That final probe means the call can overrun
-its budget by up to one floor timeout for connect plus one for read (about 0.2
-seconds with the default floor), plus scheduling overhead.
+* `ActivityWatchClient(..., request_timeout=30)` limits every request, including
+  those of a watcher. On the command line: `aw-client --request-timeout 30 ...`.
+* `query`, `import_bucket`, `export_bucket`, `export_all` and `get_info` take
+  `timeout=` for one call.
 
-`disconnect()` stops and joins the worker; it does not drain the queue. Against
-an accepted-but-silent loopback peer, the in-flight request is limited by the
-configured read timeout, and registration stops between buckets. Remaining
-requests stay on disk for reconnect. A stop requested during thread startup is
-also preserved. With the default policy, a silent connected peer therefore
-normally adds at most 10 seconds to shutdown (up to another connect timeout if
-connection establishment is still in progress), plus scheduling overhead.
+A limit that is reached raises `requests.Timeout`. It counts the time without any
+answer, separately for connecting and for reading, so a slow answer that keeps
+coming is not cut off.
 
-These are socket inactivity limits, **not strict whole-operation deadlines**.
-DNS resolution, multiple connection addresses, redirects, or a response that
-keeps trickling bytes can exceed them; the joining shutdown does not impose a
-separate wall-clock cutoff for those cases.
+`wait_for_start(timeout=10)` can overrun by about 0.2 seconds, for one last try.
+`disconnect()` waits for the request in progress and leaves the rest on disk.
 
 ## Debugging
 

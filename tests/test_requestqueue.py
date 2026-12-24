@@ -22,6 +22,7 @@ from aw_client.client import RequestQueue
 
 class MockClient:
     client_name = "Mock"
+    _watcher_timeout = 10.0
 
     def __init__(self):
         self.testing = True
@@ -138,7 +139,7 @@ def test_wait_for_queue_empty_timeout():
     # the timeout without adding a multi-second sleep to every run.
     release = threading.Event()
 
-    def slow_post(endpoint, data):
+    def slow_post(endpoint, data, timeout=None):
         release.wait(10)
 
     with mock.patch.object(client, "_post", slow_post):
@@ -298,7 +299,7 @@ def test_transient_ack_error_does_not_kill_queue_thread(tmp_path):
     operations = []
 
     class RecordingClient(MockClient):
-        def _post(self, endpoint, data):
+        def _post(self, endpoint, data, timeout=None):
             operation = ("post", data["n"])
             if operation in operations:
                 # The server becomes unavailable for an already-delivered heartbeat.
@@ -437,7 +438,7 @@ def test_ack_recovery_is_logged_once(caplog, tmp_path):
 
 def test_shutdown_during_successful_send_still_acknowledges(tmp_path):
     class StoppingClient(MockClient):
-        def _post(self, endpoint, data):
+        def _post(self, endpoint, data, timeout=None):
             rq.stop()
             return requests.Response()
 

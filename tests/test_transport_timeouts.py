@@ -162,7 +162,6 @@ def test_transport_timeout_default_and_override(isolated_client, monkeypatch, me
 
     monkeypatch.setattr(client_module.req, method, reply)
     default_client = ActivityWatchClient("default-policy")
-    assert default_client.request_timeout == 10
     client = ActivityWatchClient("policy", request_timeout=3)
     request = getattr(client, "_" + method)
     args: Tuple[Any, ...] = ("info", {}) if method == "post" else ("info",)
@@ -170,6 +169,38 @@ def test_transport_timeout_default_and_override(isolated_client, monkeypatch, me
     request(*args, timeout=60)
     request(*args, timeout=None)
     assert seen == [3, 60, 3]
+
+    seen.clear()
+    getattr(default_client, "_" + method)(*args)
+    assert seen == [None], "without a policy, None has to go on meaning no limit"
+
+
+@pytest.mark.parametrize("policy, expected", [(None, 10), (3, 3)])
+def test_what_a_watcher_waits_for_is_limited(
+    isolated_client, monkeypatch, policy, expected
+):
+    seen = []
+
+    def reply(url, **kwargs):
+        seen.append((url.split("/api/0/")[1], kwargs["timeout"]))
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"{}"
+        return response
+
+    monkeypatch.setattr(client_module.req, "get", reply)
+    monkeypatch.setattr(client_module.req, "post", reply)
+    client = ActivityWatchClient("watcher", request_timeout=policy)
+    client.get_info()
+    client.request_queue.register_bucket("test", "test")
+    client.request_queue._create_buckets()
+    client.request_queue.add_request("buckets/test/heartbeat", {"x": 1})
+    client.request_queue._dispatch_request()
+    assert seen == [
+        ("info", expected),
+        ("buckets/test", expected),
+        ("buckets/test/heartbeat", expected),
+    ]
 
 
 @pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])

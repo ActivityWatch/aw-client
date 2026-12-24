@@ -30,15 +30,15 @@ class _Context:
 
 
 def _validate_request_timeout(
-    ctx: click.Context, param: click.Parameter, value: float
-) -> float:
+    ctx: click.Context, param: click.Parameter, value: Optional[float]
+) -> Optional[float]:
     """Reject non-finite/non-positive values at parse time, not in the client.
 
     Click's FloatRange(min=0, min_open=True) accepts ``inf`` and ``nan``; the
     client's _validate_timeout would then raise inside the group callback,
     surfacing as an uncaught traceback instead of a usage error.
     """
-    if not math.isfinite(value) or value <= 0:
+    if value is not None and (not math.isfinite(value) or value <= 0):
         raise click.BadParameter("must be a finite number greater than zero")
     return value
 
@@ -71,11 +71,10 @@ def _validate_request_timeout(
 )
 @click.option(
     "--request-timeout",
-    default=10.0,
+    default=None,
     type=float,
     callback=_validate_request_timeout,
-    show_default=True,
-    help="HTTP connect/read inactivity timeout in seconds; increase for long operations.",
+    help="Give up when the server sends nothing for this many seconds. No limit by default.",
 )
 @click.pass_context
 def main(
@@ -85,7 +84,7 @@ def main(
     host: Optional[str],
     port: Optional[int],
     profile: Optional[str],
-    request_timeout: float,
+    request_timeout: Optional[float],
 ):
     ctx.obj = _Context()
     # default=None so `--port 5600` is a real override, not discarded as
