@@ -194,6 +194,8 @@ class ActivityWatchClient:
         self.request_queue = RequestQueue(self)
         # Dict of each last heartbeat in each bucket
         self.last_heartbeat = {}  # type: Dict[str, Event]
+        # Endpoint (with its pulsetime) the held heartbeat of each bucket goes to.
+        self._heartbeat_endpoint = {}  # type: Dict[str, str]
         # Committed heartbeats whose queue write failed, retried in order before the next commit.
         # Bounded so a sustained failure can't grow memory without limit; the oldest are dropped.
         self._unqueued_heartbeats = {}  # type: Dict[str, Deque[Tuple[str, dict]]]
@@ -383,6 +385,7 @@ class ActivityWatchClient:
 
         if queued:
             self._warn_queue_before_connect()
+            self._heartbeat_endpoint[bucket_id] = endpoint
             # Pre-merge heartbeats
             if bucket_id not in self.last_heartbeat:
                 self.last_heartbeat[bucket_id] = event
@@ -548,7 +551,20 @@ class ActivityWatchClient:
         if not self.request_queue.is_alive():
             self.request_queue.start()
 
+    def _flush_held_heartbeats(self) -> None:
+        """Queue the merged heartbeats still held in memory, so a shutdown keeps them.
+
+        While the server is away they can span minutes; the queue is on disk.
+        """
+        for bucket_id, event in list(self.last_heartbeat.items()):
+            endpoint = self._heartbeat_endpoint.get(bucket_id)
+            if endpoint and self._queue_heartbeat(
+                bucket_id, endpoint, event.to_json_dict()
+            ):
+                del self.last_heartbeat[bucket_id]
+
     def disconnect(self):
+        self._flush_held_heartbeats()
         self.request_queue.stop()
         self.request_queue.join()
 

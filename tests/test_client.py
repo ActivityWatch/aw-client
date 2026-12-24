@@ -340,6 +340,23 @@ def test_queued_heartbeat_commits_less_often_while_server_is_away():
     assert sent[0]["duration"] == 65
 
 
+def test_disconnect_queues_the_heartbeats_held_while_the_server_is_away():
+    """The longer offline interval must not cost a shutdown the held minutes."""
+    client, sent = _client_with_flaky_queue([True] * 5)
+    client.request_queue.connected = False
+    client.request_queue.stop = lambda: None  # type: ignore
+    client.request_queue.join = lambda: None  # type: ignore
+    for t in range(0, 61, 5):
+        client.heartbeat("b", _event(t, {"a": 1}), pulsetime=10, queued=True)
+    assert sent == []
+
+    client.disconnect()
+
+    assert len(sent) == 1
+    assert sent[0]["duration"] == 60
+    assert client.last_heartbeat == {}
+
+
 def test_queued_heartbeat_commit_interval_zero_commits_every_merge():
     """aw-client#172: commit_interval=0 is falsy and was replaced by the default."""
     client, sent = _client_with_flaky_queue([True] * 10)
