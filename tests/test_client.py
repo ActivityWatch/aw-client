@@ -323,6 +323,23 @@ def test_wait_for_start_bounds_each_probe_by_the_time_left(monkeypatch):
     assert clock.now <= 10.1 + 1e-9
 
 
+def test_queued_heartbeat_commits_less_often_while_server_is_away():
+    """Each commit is a queued request replayed later: fewer while disconnected."""
+    client, sent = _client_with_flaky_queue([True] * 100)
+    client.commit_interval = 10
+    client.request_queue.connected = False
+    for t in range(0, 61, 5):
+        client.heartbeat("b", _event(t, {"a": 1}), pulsetime=10, queued=True)
+    assert sent == []
+
+    client.request_queue.connected = True
+    client.heartbeat("b", _event(65, {"a": 1}), pulsetime=10, queued=True)
+    # Back online the default applies again, and nothing held is lost.
+    assert len(sent) == 1
+    assert sent[0]["timestamp"].startswith("2026-01-01T00:00:00")
+    assert sent[0]["duration"] == 65
+
+
 def test_queued_heartbeat_commit_interval_zero_commits_every_merge():
     """aw-client#172: commit_interval=0 is falsy and was replaced by the default."""
     client, sent = _client_with_flaky_queue([True] * 10)
