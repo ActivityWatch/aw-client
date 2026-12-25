@@ -362,7 +362,7 @@ def test_disconnect_queues_the_heartbeats_held_while_the_server_is_away():
 def test_configured_commit_interval_is_kept_while_server_is_away(monkeypatch):
     """Only the shipped default gives way: commit_interval = 0 in config stays 0."""
     config = tomlkit.parse(default_config)
-    config["client-testing"]["commit_interval"] = 0
+    config["client-testing"]["commit_interval"] = 0  # type: ignore[index]
     monkeypatch.setattr(client_module, "load_config", lambda: config)
     client, sent = _client_with_flaky_queue([True] * 10)
     client.request_queue.connected = False
