@@ -328,7 +328,6 @@ def test_wait_for_start_bounds_each_probe_by_the_time_left(monkeypatch):
 def test_queued_heartbeat_commits_less_often_while_server_is_away():
     """Each commit is a queued request replayed later: fewer while disconnected."""
     client, sent = _client_with_flaky_queue([True] * 100)
-    client.commit_interval = 10
     client.request_queue.connected = False
     for t in range(0, 56, 5):
         client.heartbeat("b", _event(t, {"a": 1}), pulsetime=10, queued=True)
@@ -382,4 +381,15 @@ def test_queued_heartbeat_commit_interval_zero_commits_every_merge():
         )
 
     # Every merged heartbeat is committed exactly once instead of held in memory.
+    assert len(sent) == 3
+
+
+def test_commit_interval_assigned_after_construction_is_kept_while_server_is_away():
+    """A watcher setting client.commit_interval = 0 later loses nothing on a kill."""
+    client, sent = _client_with_flaky_queue([True] * 10)
+    client.commit_interval = 0
+    client.request_queue.connected = False
+    for t in range(4):
+        client.heartbeat("b", _event(t, {"a": 1}), pulsetime=10, queued=True)
+
     assert len(sent) == 3

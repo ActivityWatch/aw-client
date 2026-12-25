@@ -195,9 +195,7 @@ class ActivityWatchClient:
         # The longer offline interval replaces only the shipped default. A
         # commit_interval set in aw-client.toml (e.g. 0, to lose nothing on a
         # kill) is kept while the server is away too.
-        self._commit_interval_is_default = self.commit_interval == (
-            shipped_commit_interval(client_key)
-        )
+        self._shipped_commit_interval = shipped_commit_interval(client_key)
 
         self.request_queue = RequestQueue(self)
         # Dict of each last heartbeat in each bucket
@@ -391,7 +389,7 @@ class ActivityWatchClient:
         if (
             queued
             and commit_interval is None
-            and self._commit_interval_is_default
+            and self.commit_interval == self._shipped_commit_interval
             and self.request_queue.server_away
         ):
             _commit_interval = max(_commit_interval, _OFFLINE_COMMIT_INTERVAL)
