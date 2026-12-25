@@ -8,10 +8,12 @@ from requests.exceptions import HTTPError
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
 import pytest
+import tomlkit
 
 from aw_core.models import Event
 from aw_client import ActivityWatchClient
 from aw_client import client as client_module
+from aw_client.config import default_config
 
 
 def create_unique_event():
@@ -355,6 +357,19 @@ def test_disconnect_queues_the_heartbeats_held_while_the_server_is_away():
     assert len(sent) == 1
     assert sent[0]["duration"] == 55
     assert client.last_heartbeat == {}
+
+
+def test_configured_commit_interval_is_kept_while_server_is_away(monkeypatch):
+    """Only the shipped default gives way: commit_interval = 0 in config stays 0."""
+    config = tomlkit.parse(default_config)
+    config["client-testing"]["commit_interval"] = 0
+    monkeypatch.setattr(client_module, "load_config", lambda: config)
+    client, sent = _client_with_flaky_queue([True] * 10)
+    client.request_queue.connected = False
+    for t in range(4):
+        client.heartbeat("b", _event(t, {"a": 1}), pulsetime=10, queued=True)
+
+    assert len(sent) == 3
 
 
 def test_queued_heartbeat_commit_interval_zero_commits_every_merge():

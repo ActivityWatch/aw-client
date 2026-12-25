@@ -29,7 +29,7 @@ from aw_core.dirs import get_data_dir
 from aw_core.models import Event
 from aw_transform.heartbeats import heartbeat_merge
 
-from .config import load_config, load_local_server_api_key
+from .config import load_config, load_local_server_api_key, shipped_commit_interval
 from .profile import (
     DEFAULT_PROFILE,
     export_profile,
@@ -192,6 +192,12 @@ class ActivityWatchClient:
         self.instance = SingleInstance(instance_name)
 
         self.commit_interval = client_config["commit_interval"]
+        # The longer offline interval replaces only the shipped default. A
+        # commit_interval set in aw-client.toml (e.g. 0, to lose nothing on a
+        # kill) is kept while the server is away too.
+        self._commit_interval_is_default = self.commit_interval == (
+            shipped_commit_interval(client_key)
+        )
 
         self.request_queue = RequestQueue(self)
         # Dict of each last heartbeat in each bucket
@@ -382,7 +388,12 @@ class ActivityWatchClient:
         _commit_interval = (
             commit_interval if commit_interval is not None else self.commit_interval
         )
-        if queued and commit_interval is None and self.request_queue.server_away:
+        if (
+            queued
+            and commit_interval is None
+            and self._commit_interval_is_default
+            and self.request_queue.server_away
+        ):
             _commit_interval = max(_commit_interval, _OFFLINE_COMMIT_INTERVAL)
 
         if queued:
@@ -656,6 +667,8 @@ class RequestQueue(threading.Thread):
     # requests are kept in the queue and retried (dropped on anything else).
     # 503 in particular is sent by aw-server when the heartbeat lock times out.
     RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
+    # Statuses a reverse proxy sends while the server behind it is not up.
+    BACKEND_AWAY_STATUS_CODES = {502, 503, 504}
 
     def __init__(
         self,
@@ -820,7 +833,12 @@ class RequestQueue(threading.Thread):
             # False for any non-2xx status, so a plain `if e.response` never
             # matches an error response.
             response = e.response
-            self._unanswered = response is None
+            # A reverse proxy answers 502/503/504 while aw-server is down (see
+            # wait_for_start), so those don't count as the server answering.
+            self._unanswered = (
+                response is None
+                or response.status_code in self.BACKEND_AWAY_STATUS_CODES
+            )
             status_code = response.status_code if response is not None else None
             if response is not None and status_code in self.RETRY_STATUS_CODES:
                 # Transient server-side problem (busy, overloaded, restarting

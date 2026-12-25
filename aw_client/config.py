@@ -48,6 +48,13 @@ def load_config():
     return load_config_toml("aw-client", default_config)
 
 
+def shipped_commit_interval(client_key: str) -> Optional[float]:
+    """The commit_interval aw-client ships for a [client] section, if any."""
+    section = tomlkit.parse(default_config).get(client_key, {})
+    value = section.get("commit_interval")
+    return None if value is None else float(value)
+
+
 # Directory resolution must match the server, which writes the files we read
 # (e.g. the local API key in aw-server-rust/config.toml). aw-server-rust uses
 # the `dirs` crate and aw-core/aw-server use platformdirs: both honor XDG_*
