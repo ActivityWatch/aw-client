@@ -382,7 +382,7 @@ class ActivityWatchClient:
         _commit_interval = (
             commit_interval if commit_interval is not None else self.commit_interval
         )
-        if queued and commit_interval is None and not self.request_queue.connected:
+        if queued and commit_interval is None and self.request_queue.server_away:
             _commit_interval = max(_commit_interval, _OFFLINE_COMMIT_INTERVAL)
 
         if queued:
@@ -667,6 +667,9 @@ class RequestQueue(threading.Thread):
         self.client = client
 
         self.connected = False
+        # Whether the last request got no answer. `connected` can't tell: with no
+        # registered buckets, reconnecting succeeds without asking the server.
+        self._unanswered = False
         self._stop_event = threading.Event()
 
         # Buckets that will have events queued to them, will be created if they don't exist
@@ -753,6 +756,11 @@ class RequestQueue(threading.Thread):
 
         return self.connected
 
+    @property
+    def server_away(self) -> bool:
+        """Whether requests queued now will have to wait for the server."""
+        return self._unanswered or not self.connected
+
     def wait(self, seconds) -> bool:
         return self._stop_event.wait(seconds)
 
@@ -790,6 +798,7 @@ class RequestQueue(threading.Thread):
 
         try:
             self.client._post(request.endpoint, request.data)
+            self._unanswered = False
         except (req.exceptions.ConnectionError, req.exceptions.Timeout):
             # Triggered by:
             #   - server not running (connection refused)
@@ -797,6 +806,7 @@ class RequestQueue(threading.Thread):
             # Keep the request in the queue and go back to waiting for the
             # server to become available (the run loop reconnects).
             self.connected = False
+            self._unanswered = True
             logger.warning(
                 "Connection refused or timeout, will queue requests until connection is available."
             )
@@ -810,6 +820,7 @@ class RequestQueue(threading.Thread):
             # False for any non-2xx status, so a plain `if e.response` never
             # matches an error response.
             response = e.response
+            self._unanswered = response is None
             status_code = response.status_code if response is not None else None
             if response is not None and status_code in self.RETRY_STATUS_CODES:
                 # Transient server-side problem (busy, overloaded, restarting
