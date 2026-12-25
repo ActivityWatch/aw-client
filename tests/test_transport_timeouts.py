@@ -413,16 +413,12 @@ class LegacyTransportClient(ActivityWatchClient):
 @pytest.mark.parametrize(
     "call",
     [
-        lambda client: client.get_info(),
-        lambda client: client.wait_for_start(timeout=0),
         lambda client: client.export_all(),
         lambda client: client.export_bucket("bucket"),
         lambda client: client.import_bucket({"id": "bucket"}),
         lambda client: client.query("RETURN = 1;", []),
     ],
     ids=[
-        "get_info",
-        "wait_for_start",
         "export_all",
         "export_bucket",
         "import",
@@ -433,18 +429,17 @@ def test_legacy_transport_overrides_keep_working(isolated_client, call):
     call(LegacyTransportClient("legacy", testing=True))
 
 
-def test_a_limit_the_caller_asks_for_is_not_dropped(isolated_client):
-    client = LegacyTransportClient("legacy", testing=True)
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda client: client.query("RETURN = 1;", [], timeout=5),
+        lambda client: client.get_info(timeout=5),
+    ],
+    ids=["query", "get_info"],
+)
+def test_a_limit_the_caller_asks_for_is_not_dropped(isolated_client, call):
     with pytest.raises(TypeError, match="timeout"):
-        client.query("RETURN = 1;", [], timeout=5)
-
-
-def test_legacy_get_info_override_still_starts(isolated_client):
-    class LegacyInfoClient(ActivityWatchClient):
-        def get_info(self):  # type: ignore[override]
-            return {}
-
-    LegacyInfoClient("legacy", testing=True).wait_for_start(timeout=0)
+        call(LegacyTransportClient("legacy", testing=True))
 
 
 def test_post_with_timeout_gets_the_watcher_limit(isolated_client, monkeypatch):

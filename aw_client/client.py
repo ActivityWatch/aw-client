@@ -199,10 +199,10 @@ def always_raise_for_request_errors(f: Callable[..., req.Response]):
 DEFAULT_WATCHER_TIMEOUT = 10.0
 
 
-def _accepts_timeout(method: Callable[..., Any]) -> bool:
-    """Whether ``method`` takes a ``timeout`` keyword (a subclass may predate it)."""
+def _accepts_timeout(post: Callable[..., Any]) -> bool:
+    """Whether ``post`` takes a ``timeout`` keyword (a subclass may predate it)."""
     try:
-        params = inspect.signature(method).parameters.values()
+        params = inspect.signature(post).parameters.values()
     except (TypeError, ValueError):
         return True
     return any(
@@ -210,11 +210,6 @@ def _accepts_timeout(method: Callable[..., Any]) -> bool:
         or (p.name == "timeout" and p.kind in (p.KEYWORD_ONLY, p.POSITIONAL_OR_KEYWORD))
         for p in params
     )
-
-
-def _own_limit(method: Callable[..., Any], timeout: float) -> Dict[str, Any]:
-    """The client's own limit, left out where an older override can't take it."""
-    return {"timeout": timeout} if _accepts_timeout(method) else {}
 
 
 def _callers_limit(timeout: Optional[float]) -> Dict[str, Any]:
@@ -361,8 +356,9 @@ class ActivityWatchClient:
         A subclass may override ``_post`` with the older signature, which has
         no ``timeout`` parameter; it is called the way it always was.
         """
-        limit = _own_limit(self._post, self._watcher_timeout)
-        return self._post(endpoint, data, **limit)
+        if _accepts_timeout(self._post):
+            return self._post(endpoint, data, timeout=self._watcher_timeout)
+        return self._post(endpoint, data)
 
     def _url(self, endpoint: str):
         return f"{self.server_address}/api/0/{endpoint}"
@@ -429,7 +425,7 @@ class ActivityWatchClient:
         endpoint = "info"
         if timeout is None:
             timeout = self._watcher_timeout
-        return self._get(endpoint, **_own_limit(self._get, timeout)).json()
+        return self._get(endpoint, timeout=timeout).json()
 
     #
     #   Event get/post requests
@@ -769,7 +765,7 @@ class ActivityWatchClient:
             # Requests applies the scalar separately to connect and read.
             probe_timeout = min(self._watcher_timeout, max(remaining / 2, 0.1))
             try:
-                self.get_info(**_own_limit(self.get_info, probe_timeout))
+                self.get_info(timeout=probe_timeout)
                 return
             except (
                 req.exceptions.ConnectionError,
