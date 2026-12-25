@@ -1,5 +1,6 @@
 import functools
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -198,6 +199,19 @@ def always_raise_for_request_errors(f: Callable[..., req.Response]):
 DEFAULT_WATCHER_TIMEOUT = 10.0
 
 
+def _accepts_timeout(post: Callable[..., Any]) -> bool:
+    """Whether ``post`` takes a ``timeout`` keyword (a subclass may predate it)."""
+    try:
+        params = inspect.signature(post).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (p.name == "timeout" and p.kind in (p.KEYWORD_ONLY, p.POSITIONAL_OR_KEYWORD))
+        for p in params
+    )
+
+
 class ActivityWatchClient:
     def __init__(
         self,
@@ -330,6 +344,16 @@ class ActivityWatchClient:
         if self.request_timeout is None:
             return DEFAULT_WATCHER_TIMEOUT
         return self.request_timeout
+
+    def _watcher_post(self, endpoint: str, data: Union[List[Any], Dict[str, Any]]):
+        """POST for a watcher, limited by ``_watcher_timeout``.
+
+        A subclass may override ``_post`` with the older signature, which has
+        no ``timeout`` parameter; it is called the way it always was.
+        """
+        if _accepts_timeout(self._post):
+            return self._post(endpoint, data, timeout=self._watcher_timeout)
+        return self._post(endpoint, data)
 
     def _url(self, endpoint: str):
         return f"{self.server_address}/api/0/{endpoint}"
@@ -589,7 +613,7 @@ class ActivityWatchClient:
                 "hostname": self.client_hostname,
                 "type": event_type,
             }
-            self._post(endpoint, data, timeout=self._watcher_timeout)
+            self._watcher_post(endpoint, data)
 
     def delete_bucket(self, bucket_id: str, force: bool = False):
         """Delete a bucket and all its events.
@@ -716,7 +740,8 @@ class ActivityWatchClient:
         Connect/read inactivity timeouts do not impose a total deadline on DNS,
         redirects or a peer that keeps sending response bytes.
         """
-        self._validate_timeout(timeout)
+        if math.isnan(timeout):
+            raise ValueError("wait_for_start timeout must not be NaN")
         deadline = monotonic() + timeout
         sleep_time = 0.1
         while True:
@@ -985,14 +1010,14 @@ class RequestQueue(threading.Thread):
             self.wait(0.2)  # seconds to wait before re-polling the empty queue
             return
 
-        # Custom queue clients (no ActivityWatchClient base) may lack the
-        # watcher limit and a `timeout` parameter; call them as before.
-        timeout = getattr(self.client, "_watcher_timeout", None)
+        # Custom queue clients (no ActivityWatchClient base) have no watcher
+        # limit; call their `_post` as before.
+        watcher_post = getattr(self.client, "_watcher_post", None)
         try:
-            if timeout is None:
+            if watcher_post is None:
                 self.client._post(request.endpoint, request.data)
             else:
-                self.client._post(request.endpoint, request.data, timeout=timeout)
+                watcher_post(request.endpoint, request.data)
         except (req.exceptions.ConnectionError, req.exceptions.Timeout):
             # Triggered by:
             #   - server not running (connection refused)

@@ -365,3 +365,51 @@ def test_cli_rejects_non_finite_request_timeout(monkeypatch):
         result = CliRunner().invoke(main, ["--request-timeout", bad, "buckets"])
         assert result.exit_code == 2, (bad, result.output)
         assert "must be a finite number greater than zero" in result.output
+
+
+class LegacyPostClient(ActivityWatchClient):
+    """A subclass written before `_post` took a `timeout` keyword."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.posts = []
+
+    def _post(self, endpoint, data, params=None):
+        self.posts.append(endpoint)
+        return requests.Response()
+
+
+def test_legacy_post_override_creates_a_bucket(isolated_client):
+    client = LegacyPostClient("legacy", testing=True)
+    client.create_bucket("bucket", "test")
+    assert client.posts == ["buckets/bucket"]
+
+
+def test_legacy_post_override_still_delivers_queued_requests(isolated_client):
+    client = LegacyPostClient("legacy", testing=True)
+    queue = client.request_queue
+    queue.add_request("buckets/bucket/heartbeat", {"a": 1})
+    queue._dispatch_request()
+    assert client.posts == ["buckets/bucket/heartbeat"]
+    assert queue._persistqueue.qsize() == 0
+
+
+def test_post_with_timeout_gets_the_watcher_limit(isolated_client, monkeypatch):
+    client = ActivityWatchClient("limit", testing=True, request_timeout=3)
+    seen = []
+    monkeypatch.setattr(
+        client, "_post", lambda endpoint, data, *, timeout: seen.append(timeout)
+    )
+    client.create_bucket("bucket", "test")
+    assert seen == [3]
+
+
+@pytest.mark.parametrize("budget", [0, -1])
+def test_wait_for_start_with_no_budget_left_still_probes_once(
+    isolated_client, monkeypatch, budget
+):
+    client = ActivityWatchClient("spent", testing=True)
+    probes = []
+    monkeypatch.setattr(client, "get_info", lambda *, timeout: probes.append(timeout))
+    client.wait_for_start(timeout=budget)
+    assert len(probes) == 1
