@@ -434,7 +434,7 @@ class ActivityWatchClient:
     def get_eventcount(
         self,
         bucket_id: str,
-        limit: int = -1,
+        limit: int = -1,  # has no effect, kept so that existing calls go on working
         start: Optional[datetime] = None,
         end: Optional[datetime] = None,
     ) -> int:
