@@ -854,6 +854,8 @@ def test_empty_classes_query_execution(datastore, monkeypatch, builder, source):
     assert all(e["data"]["$category"] == ["Uncategorized"] for e in events)
     assert _minutes(events) == pytest.approx(15 if builder == "multidevice" else 10)
     _assert_no_overlap(events)
+
+
 def test_always_active_pattern_ending_in_backslash_parses(datastore):
     """A trailing backslash used to escape the closing quote of the pattern."""
     desktop = DesktopQueryParams(
