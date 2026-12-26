@@ -726,6 +726,21 @@ def _retry_delay(response: req.Response) -> float:
     return max(RETRY_DELAY_DEFAULT, min(delay, RETRY_DELAY_MAX))
 
 
+def _get_data_dir_tolerating_race(module_name: str) -> str:
+    """Return the module data dir, tolerating a concurrent creation race.
+
+    aw_core.dirs.ensure_path_exists (released aw-core <= 0.5.18) does a
+    check-then-create, so a second watcher starting at the same moment can win
+    the mkdir and raise FileExistsError even though the directory now exists.
+    aw-core master fixes this (ActivityWatch/aw-core#228), but until a release
+    carrying it ships, retry once: the path exists after the race is lost.
+    """
+    try:
+        return get_data_dir(module_name)
+    except FileExistsError:
+        return get_data_dir(module_name)
+
+
 class RequestQueue(threading.Thread):
     """Used to asynchronously send heartbeats.
 
@@ -759,10 +774,9 @@ class RequestQueue(threading.Thread):
         self._attempt_reconnect_interval = 10
 
         if persistqueue_path is None:
-            data_dir = get_data_dir("aw-client")
+            data_dir = _get_data_dir_tolerating_race("aw-client")
             queued_dir = os.path.join(data_dir, "queued")
-            if not os.path.exists(queued_dir):
-                os.makedirs(queued_dir)
+            os.makedirs(queued_dir, exist_ok=True)
 
             profile = getattr(client, "profile", None)
             suffix = (

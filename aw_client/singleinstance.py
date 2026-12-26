@@ -21,7 +21,12 @@ class SingleInstance:
     """
 
     def __init__(self, client_name):
-        self.lockfile = os.path.join(get_cache_dir("client_locks"), client_name)
+        try:
+            cache_dir = get_cache_dir("client_locks")
+        except FileExistsError:
+            # Different watchers share this directory in aw-core <= 0.5.18.
+            cache_dir = get_cache_dir("client_locks")
+        self.lockfile = os.path.join(cache_dir, client_name)
         logger.debug("SingleInstance lockfile: " + self.lockfile)
         if sys.platform == "win32":
             fd = os.open(self.lockfile, os.O_CREAT | os.O_RDWR)

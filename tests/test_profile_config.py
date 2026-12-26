@@ -253,6 +253,84 @@ class TestTestingRootApiKeyLookup:
         )
 
 
+def _write_python_config(config_root: Path, appname: str, content: str) -> None:
+    server_dir = config_root / appname / "aw-server"
+    server_dir.mkdir(parents=True, exist_ok=True)
+    (server_dir / "aw-server.toml").write_text(content)
+
+
+class TestPythonServerApiKeyLookup:
+    """aw-server keeps its key in ``aw-server.toml`` under ``[server.auth]``."""
+
+    def test_default_profile(self, fake_platform_dirs):
+        _write_python_config(
+            fake_platform_dirs["config"],
+            "activitywatch",
+            '[server]\n#port = "5600"\n\n[server.auth]\napi_key = "py-secret"\n\n'
+            '[server-testing.auth]\napi_key = "py-testing"\n',
+        )
+        assert load_local_server_api_key("localhost", "5600") == "py-secret"
+        assert load_local_server_api_key("127.0.0.1", 5601) is None
+        assert load_local_server_api_key("example.com", 5600) is None
+
+    def test_changed_port(self, fake_platform_dirs):
+        _write_python_config(
+            fake_platform_dirs["config"],
+            "activitywatch",
+            '[server]\nport = "5601"\n[server.auth]\napi_key = "py-secret"\n',
+        )
+        assert load_local_server_api_key("127.0.0.1", 5601) == "py-secret"
+        assert load_local_server_api_key("127.0.0.1", 5600) is None
+
+    def test_testing_in_its_own_root(self, fake_platform_dirs):
+        _write_python_config(
+            fake_platform_dirs["config"],
+            "activitywatch-testing",
+            '[server]\nport = "5666"\n[server.auth]\napi_key = "py-testing"\n',
+        )
+        assert (
+            load_local_server_api_key("127.0.0.1", 5666, profile="testing")
+            == "py-testing"
+        )
+
+    def test_testing_in_the_shared_root(self, fake_platform_dirs):
+        _write_python_config(
+            fake_platform_dirs["config"],
+            "activitywatch",
+            '[server.auth]\napi_key = "py-secret"\n'
+            '[server-testing.auth]\napi_key = "py-testing"\n',
+        )
+        assert (
+            load_local_server_api_key("127.0.0.1", 5666, profile="testing")
+            == "py-testing"
+        )
+
+    def test_named_profile(self, fake_platform_dirs):
+        config = fake_platform_dirs["config"]
+        _write_python_config(
+            config,
+            "activitywatch-research",
+            '[server]\nport = "5667"\n[server.auth]\napi_key = "py-research"\n',
+        )
+        assert (
+            load_local_server_api_key("127.0.0.1", 5667, profile="research")
+            == "py-research"
+        )
+        assert load_local_server_api_key("127.0.0.1", 5667, profile="default") is None
+
+    def test_rust_key_comes_first(self, fake_platform_dirs):
+        config = fake_platform_dirs["config"]
+        _write_python_config(
+            config, "activitywatch", '[server.auth]\napi_key = "py-secret"\n'
+        )
+        _write_rust_config(config, "activitywatch", "config.toml", "port = 5600\n")
+        assert load_local_server_api_key("127.0.0.1", 5600) == "py-secret"
+        _write_rust_config(
+            config, "activitywatch", "config.toml", '[auth]\napi_key = "rust-secret"\n'
+        )
+        assert load_local_server_api_key("127.0.0.1", 5600) == "rust-secret"
+
+
 class TestCliPortOverride:
     def test_explicit_port_5600_is_not_discarded(self, monkeypatch):
         captured = {}
