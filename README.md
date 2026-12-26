@@ -175,6 +175,23 @@ key, since both use the `Authorization` header. The password is readable by
 anyone who can read this file, and over plain `http` to another machine it
 crosses the network unencrypted: use an `https` baseurl there.
 
+## Server on another machine with an API key
+
+A key set in the server's own config is found automatically only on the same
+computer. For a server elsewhere, or one reached through a tunnel, put the key
+in the same `[server]` section:
+
+```toml
+[server]
+baseurl = "https://aw.example.com"
+api_key = "your-secret-key-here"
+```
+
+Every request to that server then carries `Authorization: Bearer ...`. The key
+is not sent when a host or port override picks another server, and it cannot be
+combined with `auth_user`/`auth_password`. The same warnings as for the
+password apply.
+
 ## Desktop-query browser buckets
 
 `fullDesktopQuery` recognizes dedicated `aw-watcher-web-chromium`, `-arc`,
