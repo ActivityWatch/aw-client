@@ -22,6 +22,7 @@ from aw_client.client import RequestQueue
 
 class MockClient:
     client_name = "Mock"
+    _watcher_timeout = 10.0
 
     def __init__(self):
         self.testing = True
@@ -138,7 +139,7 @@ def test_wait_for_queue_empty_timeout():
     # the timeout without adding a multi-second sleep to every run.
     release = threading.Event()
 
-    def slow_post(endpoint, data):
+    def slow_post(endpoint, data, timeout=None):
         release.wait(10)
 
     with mock.patch.object(client, "_post", slow_post):
@@ -298,7 +299,7 @@ def test_transient_ack_error_does_not_kill_queue_thread(tmp_path):
     operations = []
 
     class RecordingClient(MockClient):
-        def _post(self, endpoint, data):
+        def _post(self, endpoint, data, timeout=None):
             operation = ("post", data["n"])
             if operation in operations:
                 # The server becomes unavailable for an already-delivered heartbeat.
@@ -437,7 +438,7 @@ def test_ack_recovery_is_logged_once(caplog, tmp_path):
 
 def test_shutdown_during_successful_send_still_acknowledges(tmp_path):
     class StoppingClient(MockClient):
-        def _post(self, endpoint, data):
+        def _post(self, endpoint, data, timeout=None):
             rq.stop()
             return requests.Response()
 
@@ -449,3 +450,35 @@ def test_shutdown_during_successful_send_still_acknowledges(tmp_path):
     assert rq._current is None
     restarted = _fresh_queue(MockClient(), tmp_path)
     assert restarted._get_next() is None
+
+
+def test_dispatch_supports_custom_client_without_timeout(tmp_path):
+    """A queue client written before the watcher limit must still deliver.
+
+    Such a client has no `_watcher_timeout` and a `_post(endpoint, data)`
+    without `timeout`; calling it with one would drop every heartbeat.
+    """
+
+    class LegacyClient:
+        client_name = "Legacy"
+        testing = True
+
+        def __init__(self):
+            self.posted = []
+
+        def create_bucket(self, *args, **kwargs):
+            pass
+
+        def _post(self, endpoint, data):
+            self.posted.append(endpoint)
+            return requests.Response()
+
+    client = LegacyClient()
+    rq = _fresh_queue(client, tmp_path)
+    rq.connected = True
+
+    rq.add_request("buckets/test/heartbeat?pulsetime=10", {"label": "x"})
+    rq._dispatch_request()
+
+    assert client.posted == ["buckets/test/heartbeat?pulsetime=10"]
+    assert rq._get_next() is None  # delivered, not dropped

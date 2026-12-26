@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import textwrap
 
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,20 @@ logger = logging.getLogger(__name__)
 
 class _Context:
     client: aw_client.ActivityWatchClient
+
+
+def _validate_request_timeout(
+    ctx: click.Context, param: click.Parameter, value: Optional[float]
+) -> Optional[float]:
+    """Reject non-finite/non-positive values at parse time, not in the client.
+
+    Click's FloatRange(min=0, min_open=True) accepts ``inf`` and ``nan``; the
+    client's _validate_timeout would then raise inside the group callback,
+    surfacing as an uncaught traceback instead of a usage error.
+    """
+    if value is not None and (not math.isfinite(value) or value <= 0):
+        raise click.BadParameter("must be a finite number greater than zero")
+    return value
 
 
 @click.group(
@@ -54,6 +69,13 @@ class _Context:
     default=None,
     help="Named instance profile. --testing is an alias for --profile testing.",
 )
+@click.option(
+    "--request-timeout",
+    default=None,
+    type=float,
+    callback=_validate_request_timeout,
+    help="Give up when the server sends nothing for this many seconds. No limit by default.",
+)
 @click.pass_context
 def main(
     ctx,
@@ -62,6 +84,7 @@ def main(
     host: Optional[str],
     port: Optional[int],
     profile: Optional[str],
+    request_timeout: Optional[float],
 ):
     ctx.obj = _Context()
     # default=None so `--port 5600` is a real override, not discarded as
@@ -72,6 +95,7 @@ def main(
         port=port,
         testing=testing,
         profile=profile,
+        request_timeout=request_timeout,
     )
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
 

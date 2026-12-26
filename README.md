@@ -137,6 +137,27 @@ Do not run an old client release against the same queue directories while
 retargeting servers: old versions do not enforce this destination boundary.
 This change does not alter queue payloads, retry/drop policy or dispatch order.
 
+## HTTP timeouts
+
+A watcher doesn't wait for ever on a server that accepts a request and never
+answers: queued heartbeats, bucket creation and `get_info` give up after 10 seconds
+without a byte. The heartbeat stays in the queue on disk and is sent again later.
+
+All other calls (queries, exports, reading and inserting events) have no limit
+unless you set one:
+
+* `ActivityWatchClient(..., request_timeout=30)` limits every request, including
+  those of a watcher. On the command line: `aw-client --request-timeout 30 ...`.
+* `query`, `import_bucket`, `export_bucket`, `export_all` and `get_info` take
+  `timeout=` for one call.
+
+A limit that is reached raises `requests.Timeout`. It counts the time without any
+answer, separately for connecting and for reading, so a slow answer that keeps
+coming is not cut off.
+
+`wait_for_start(timeout=10)` can overrun by about 0.2 seconds, for one last try.
+`disconnect()` waits for the request in progress and leaves the rest on disk.
+
 ## Debugging
 
 * Run python with `LOG_LEVEL=debug` to get additional debugging output
