@@ -88,6 +88,9 @@ def _buckets(ds: Datastore) -> Dict[str, Dict[str, Any]]:
         ("Focus", "ä", "ä"),
         ("Focus", "😀", "😀"),
         ('Quoted "work"', r'Editor\s+"file"', 'Editor "file"'),
+        # A rule ending in a backslash used to escape the closing quote, so the
+        # whole generated query failed to parse (ActivityWatch/aw-client#190).
+        ("Drive C", r"C:\\", "C:\\"),
     ],
 )
 def test_canonical_category_roundtrip(datastore, builder, category, pattern, title):
@@ -851,3 +854,27 @@ def test_empty_classes_query_execution(datastore, monkeypatch, builder, source):
     assert all(e["data"]["$category"] == ["Uncategorized"] for e in events)
     assert _minutes(events) == pytest.approx(15 if builder == "multidevice" else 10)
     _assert_no_overlap(events)
+def test_always_active_pattern_ending_in_backslash_parses(datastore):
+    """A trailing backslash used to escape the closing quote of the pattern."""
+    desktop = DesktopQueryParams(
+        bid_window="aw-watcher-window_desk",
+        bid_afk="aw-watcher-afk_desk",
+        classes=CLASSES,
+        always_active_pattern=r"C:\\",
+    )
+    _insert(
+        datastore,
+        desktop.bid_window,
+        "currentwindow",
+        "desk",
+        [(0, 10, {"app": "C:\\", "title": "C:\\"})],
+    )
+    _insert(
+        datastore,
+        desktop.bid_afk,
+        "afkstatus",
+        "desk",
+        [(-30, -20, {"status": "afk"})],
+    )
+    events = _run(datastore, canonicalEvents(desktop) + "\nRETURN = events;")
+    assert _minutes(events) == pytest.approx(10)
