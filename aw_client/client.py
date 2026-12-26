@@ -1,3 +1,4 @@
+import base64
 import functools
 import hashlib
 import ipaddress
@@ -82,6 +83,40 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+class _BasicAuth(req.auth.AuthBase):
+    """Send a fixed ``Authorization: Basic`` value.
+
+    Passed as ``auth=`` so Requests does not replace it with a ``~/.netrc``
+    entry for the same host, which it does for a header set by hand.
+    """
+
+    def __init__(self, value: str):
+        self.value = value
+
+    def __call__(self, r):
+        r.headers["Authorization"] = self.value
+        return r
+
+
+def _basic_auth_header(server_config: Any) -> Optional[str]:
+    """``Authorization`` value for ``auth_user``/``auth_password``, or None if unset.
+
+    For a server behind a reverse proxy that asks for a login (nginx
+    ``auth_basic``). An empty password is a password; a missing one is an error.
+    """
+    user = server_config.get("auth_user")
+    password = server_config.get("auth_password")
+    if user is None and password is None:
+        return None
+    if not user or password is None:
+        raise ValueError("auth_user and auth_password must be set together")
+    user, password = str(user), str(password)
+    if ":" in user:
+        raise ValueError("auth_user must not contain ':'")
+    token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+    return f"Basic {token}"
 
 
 def _queue_destination(address: str) -> Tuple[str, str, int, str]:
@@ -273,6 +308,41 @@ class ActivityWatchClient:
         self.server_api_key = load_local_server_api_key(
             str(server_host), server_port, profile=resolved
         )
+        self._basic_auth = _basic_auth_header(server_config)
+        if self._basic_auth:
+            # The login belongs to the server configured next to it. A host or
+            # port given by the caller can select another server, which must
+            # not receive the password.
+            if baseurl:
+                login_for_destination = use_baseurl
+            else:
+                login_for_destination = str(server_host) == str(
+                    server_config.get("hostname", _config["server"]["hostname"])
+                ) and str(server_port) == str(
+                    server_config.get("port", _config["server"]["port"])
+                )
+            if not login_for_destination:
+                logger.warning(
+                    "Not sending the auth_user/auth_password from aw-client.toml "
+                    "to %s: it is for the configured server, not this one",
+                    self.server_address,
+                )
+                self._basic_auth = None
+        if self._basic_auth and self.server_api_key:
+            # Both go in the Authorization header, so only one can be sent.
+            raise ValueError(
+                "auth_user/auth_password are set, but the server at "
+                f"{server_host}:{server_port} has an API key: use one or the other"
+            )
+        if (
+            self._basic_auth
+            and urlsplit(self.server_address).scheme != "https"
+            and not _is_loopback_host(server_host)
+        ):
+            logger.warning(
+                "auth_password is sent unencrypted over http to %s; use an https baseurl",
+                server_host,
+            )
         # A local server must never be reached through a system proxy: NO_PROXY
         # often lists "localhost" but not "127.0.0.1", which sends every request
         # to the proxy and fails (#41). Remote servers keep honoring the env.
@@ -310,6 +380,11 @@ class ActivityWatchClient:
             request_headers.setdefault("Authorization", f"Bearer {self.server_api_key}")
         return request_headers
 
+    def _auth(self) -> Optional[req.auth.AuthBase]:
+        if self._basic_auth and not self.server_api_key:
+            return _BasicAuth(self._basic_auth)
+        return None
+
     @always_raise_for_request_errors
     def _get(
         self,
@@ -322,6 +397,7 @@ class ActivityWatchClient:
             params=params,
             headers=self._headers(),
             proxies=self._proxies,
+            auth=self._auth(),
             timeout=timeout,
         )
 
@@ -341,6 +417,7 @@ class ActivityWatchClient:
             headers=headers,
             params=params,
             proxies=self._proxies,
+            auth=self._auth(),
         )
 
     @always_raise_for_request_errors
@@ -353,6 +430,7 @@ class ActivityWatchClient:
             data=json.dumps(data),
             headers=headers,
             proxies=self._proxies,
+            auth=self._auth(),
         )
 
     def get_info(self, timeout: Optional[float] = None):
