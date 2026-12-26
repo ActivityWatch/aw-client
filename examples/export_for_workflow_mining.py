@@ -84,7 +84,9 @@ def main() -> None:
     since = now - timedelta(days=args.days)
 
     aw = ActivityWatchClient(client_name="export_for_workflow_mining")
-    print(f"Querying the last {args.days} day(s) of events for host '{args.hostname}'...")
+    print(
+        f"Querying the last {args.days} day(s) of events for host '{args.hostname}'..."
+    )
     # The categories the user has set up, or the default ones
     query = build_query(args.hostname, get_classes(aw))
     data = aw.query(query, [(since, now)])
@@ -107,15 +109,30 @@ def test_serialize_events_sorts_by_parsed_time_not_string():
     # 2024-01-02 01:00 UTC (earlier) -- yet "...01-01T23..." < "...01-02T01..."
     # as strings, because the offsets differ.
     raw = [
-        {"timestamp": "2024-01-01T23:30:00-05:00", "duration": 60, "data": {"app": "later"}},
-        {"timestamp": "2024-01-02T01:00:00Z", "duration": 60, "data": {"app": "earlier"}},
+        {
+            "timestamp": "2024-01-01T23:30:00-05:00",
+            "duration": 60,
+            "data": {"app": "later"},
+        },
+        {
+            "timestamp": "2024-01-02T01:00:00Z",
+            "duration": 60,
+            "data": {"app": "earlier"},
+        },
     ]
     result = serialize_events(raw)
     assert [e["data"]["app"] for e in result] == ["earlier", "later"]
 
 
 def test_serialize_events_keeps_only_expected_fields():
-    raw = [{"timestamp": "2024-01-01T09:00:00Z", "duration": 60, "data": {"app": "a"}, "id": 123}]
+    raw = [
+        {
+            "timestamp": "2024-01-01T09:00:00Z",
+            "duration": 60,
+            "data": {"app": "a"},
+            "id": 123,
+        }
+    ]
     result = serialize_events(raw)
     assert set(result[0].keys()) == {"timestamp", "duration", "data"}
 
