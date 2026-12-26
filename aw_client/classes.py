@@ -4,6 +4,7 @@ Default classes
 Taken from default classes in aw-webui
 """
 
+import json
 import logging
 import random
 from typing import (
@@ -71,7 +72,9 @@ def get_classes(
 ) -> List[Tuple[List[str], dict]]:
     """
     Get classes from server-side settings using the supplied client, or a new default client.
-    Missing, empty or unavailable settings fall back to the default classes.
+    Missing, invalid or unavailable settings fall back to the default classes.
+    An explicitly saved empty list means "no categories" and returns [],
+    matching aw-webui and aw-server-rust.
     """
     if awc is None:
         awc = aw_client.ActivityWatchClient(f"get-setting-{random.randint(0, 10000)}")
@@ -82,9 +85,21 @@ def get_classes(
             "Failed to get classes from server, using default classes as fallback"
         )
         return default_classes
-    if not classes:
+    if isinstance(classes, str):
+        # Some writers double-encode the setting as a JSON string.
+        try:
+            classes = json.loads(classes)
+        except ValueError:
+            classes = None
+    if not isinstance(classes, list) or not all(
+        isinstance(v, dict)
+        and isinstance(v.get("name"), list)
+        and all(isinstance(part, str) for part in v["name"])
+        and isinstance(v.get("rule"), dict)
+        for v in classes
+    ):
         logger.warning(
-            "Classes setting is empty/unset, using default classes as fallback"
+            "Classes setting is unset or invalid, using default classes as fallback"
         )
         return default_classes
     # map into list of tuples

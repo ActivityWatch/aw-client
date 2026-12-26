@@ -39,6 +39,29 @@ class EnhancedJSONEncoder(json.JSONEncoder):
         return super().default(o)
 
 
+def _close_trailing_backslash(regex: str) -> str:
+    """Append an empty group to a regex that ends in a backslash.
+
+    Both servers read a backslash before a quote as an escaped quote, so a rule
+    such as ``C:\\\\`` never closes its string literal and the whole query fails to
+    parse. An empty group matches the same text, so the rule keeps its meaning.
+    """
+    return regex + "(?:)" if regex.endswith("\\") else regex
+
+
+def _classes_with_closed_backslashes(
+    classes: List[Tuple[List[str], dict]],
+) -> List[Tuple[List[str], dict]]:
+    """Copy of ``classes`` whose regex rules never end in a bare backslash."""
+    closed = []
+    for category_id, rule in classes:
+        regex = rule.get("regex") if isinstance(rule, dict) else None
+        if isinstance(regex, str):
+            rule = {**rule, "regex": _close_trailing_backslash(regex)}
+        closed.append((category_id, rule))
+    return closed
+
+
 """
 Do these dataclasses look confusing?
 Read up on dataclass inheritance: https://stackoverflow.com/a/53085935/965332
@@ -48,7 +71,9 @@ Read up on dataclass inheritance: https://stackoverflow.com/a/53085935/965332
 @dataclass
 class _QueryParamsDefaultsBase:
     bid_browsers: List[str] = field(default_factory=list)
-    classes: List[Tuple[List[str], dict]] = field(default_factory=list)
+    # None means "not set": fetch the classes from server settings.
+    # An explicit [] means "no categories" and is kept as-is.
+    classes: Optional[List[Tuple[List[str], dict]]] = None
     filter_classes: List[List[str]] = field(default_factory=list)
     filter_afk: bool = True
     include_audible: bool = True
@@ -122,7 +147,7 @@ def canonicalEvents(
     - ``exact_bucket_ids``: bucket IDs are exact, use ``query_bucket``
       directly instead of prefix-matching with ``find_bucket``.
     """
-    if not params.classes:
+    if params.classes is None:
         # if categories not explicitly set,
         # get categories from server settings
         params.classes = get_classes()
@@ -130,11 +155,20 @@ def canonicalEvents(
     # Needs escaping for regex patterns like '\w' to work (JSON.stringify adds extra unnecessary escaping)
     # AQL accepts literal Unicode but does not decode JSON's \uXXXX escapes.
     classes_str = json.dumps(
-        params.classes, cls=EnhancedJSONEncoder, ensure_ascii=False
+        _classes_with_closed_backslashes(params.classes),
+        cls=EnhancedJSONEncoder,
+        ensure_ascii=False,
     )
     classes_str = re.sub(r"\\\\", r"\\", classes_str)
 
     cat_filter_str = json.dumps(params.filter_classes, ensure_ascii=False)
+
+    # Same for the always-active pattern, which is interpolated unescaped.
+    always_active_str = ""
+    if isDesktopParams(params) and params.always_active_pattern:
+        always_active_str = _close_trailing_backslash(
+            params.always_active_pattern
+        ).replace('"', '\\"')
 
     # For simplicity, we assume that bid_window and bid_android are exchangeable (note however it needs special treatment)
     bid_window = (
@@ -164,10 +198,7 @@ def canonicalEvents(
             not_afk = period_union(not_afk, not_treat_as_afk);
             not_treat_as_afk = filter_keyvals_regex(events, "title", "%s");
             not_afk = period_union(not_afk, not_treat_as_afk);"""
-                    % (
-                        params.always_active_pattern.replace('"', '\\"'),
-                        params.always_active_pattern.replace('"', '\\"'),
-                    )
+                    % (always_active_str, always_active_str)
                     if params.always_active_pattern
                     else ""
                 )
@@ -197,7 +228,8 @@ def canonicalEvents(
                 else ""
             ),
             # Categorize
-            f"events = categorize(events, {classes_str});" if params.classes else "",
+            # An explicit [] still runs categorize, so events read as Uncategorized
+            f"events = categorize(events, {classes_str});",
             # Filter out selected categories
             (
                 f'events = filter_keyvals(events, "$category", {cat_filter_str});'
@@ -245,8 +277,8 @@ def canonicalMultideviceEvents(host_params: Sequence[HostQueryParams]) -> str:
     if not host_params:
         return "events = [];\nnot_afk = [];"
 
-    classes = next((p.classes for p in host_params if p.classes), None)
-    if not classes:
+    classes = next((p.classes for p in host_params if p.classes is not None), None)
+    if classes is None:
         classes = get_classes()
 
     fragments = []
