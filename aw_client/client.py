@@ -42,7 +42,7 @@ from aw_core.dirs import get_data_dir
 from aw_core.models import Event
 from aw_transform.heartbeats import heartbeat_merge
 
-from .config import load_config, load_local_server_api_key
+from .config import load_config, load_local_server_api_key, shipped_commit_interval
 from .profile import (
     DEFAULT_PROFILE,
     export_profile,
@@ -55,6 +55,12 @@ from .singleinstance import SingleInstance
 
 # Per-bucket cap on heartbeats held in memory while queue writes fail (e.g. disk full)
 _MAX_UNQUEUED_HEARTBEATS = 1000
+# Default commit interval while the server is away. Every commit becomes one
+# queued request that is replayed when the server returns, so committing every
+# few seconds turns days away into hours of catching up. This is also the most a
+# watcher loses when it is stopped without disconnect() (e.g. SIGTERM), so keep
+# it short.
+_OFFLINE_COMMIT_INTERVAL = 60.0
 
 # FIXME: This line is probably badly placed
 logging.getLogger("requests").setLevel(logging.WARNING)
@@ -317,10 +323,15 @@ class ActivityWatchClient:
         self.instance = SingleInstance(instance_name)
 
         self.commit_interval = client_config["commit_interval"]
+        # The longer offline interval replaces only the shipped default. A
+        # commit_interval set in aw-client.toml (e.g. 0, to lose nothing on a
+        # kill) is kept while the server is away too.
+        self._shipped_commit_interval = shipped_commit_interval(client_key)
 
         self.request_queue = RequestQueue(self)
         # Dict of each last heartbeat in each bucket
         self.last_heartbeat = {}  # type: Dict[str, Event]
+        self._heartbeat_endpoints = {}  # type: Dict[str, str]
         # Committed heartbeats whose queue write failed, retried in order before the next commit.
         # Bounded so a sustained failure can't grow memory without limit; the oldest are dropped.
         self._unqueued_heartbeats = {}  # type: Dict[str, Deque[Tuple[str, dict]]]
@@ -501,7 +512,7 @@ class ActivityWatchClient:
     def get_eventcount(
         self,
         bucket_id: str,
-        limit: int = -1,
+        limit: int = -1,  # has no effect, kept so that existing calls go on working
         start: Optional[datetime] = None,
         end: Optional[datetime] = None,
     ) -> int:
@@ -542,12 +553,20 @@ class ActivityWatchClient:
         _commit_interval = (
             commit_interval if commit_interval is not None else self.commit_interval
         )
+        if (
+            queued
+            and commit_interval is None
+            and self.commit_interval == self._shipped_commit_interval
+            and self.request_queue.server_away
+        ):
+            _commit_interval = max(_commit_interval, _OFFLINE_COMMIT_INTERVAL)
 
         if queued:
             self._warn_queue_before_connect()
             # Pre-merge heartbeats
             if bucket_id not in self.last_heartbeat:
                 self.last_heartbeat[bucket_id] = event
+                self._heartbeat_endpoints[bucket_id] = endpoint
                 return None
 
             last_heartbeat = self.last_heartbeat[bucket_id]
@@ -569,7 +588,8 @@ class ActivityWatchClient:
                     self.last_heartbeat[bucket_id] = merge
             else:
                 data = last_heartbeat.to_json_dict()
-                if not self._queue_heartbeat(bucket_id, endpoint, data):
+                previous_endpoint = self._heartbeat_endpoints[bucket_id]
+                if not self._queue_heartbeat(bucket_id, previous_endpoint, data):
                     # Can't merge with the new event, so hold the old one for retry.
                     unqueued = self._unqueued_heartbeats.setdefault(
                         bucket_id, deque(maxlen=_MAX_UNQUEUED_HEARTBEATS)
@@ -581,8 +601,9 @@ class ActivityWatchClient:
                                 f"Unqueued heartbeat buffer for {bucket_id} is full, dropping oldest heartbeats"
                             )
                         self._dropped_heartbeats[bucket_id] = dropped + 1
-                    unqueued.append((endpoint, data))
+                    unqueued.append((previous_endpoint, data))
                 self.last_heartbeat[bucket_id] = event
+            self._heartbeat_endpoints[bucket_id] = endpoint
         else:
             self._post(endpoint, event.to_json_dict())
 
@@ -727,19 +748,48 @@ class ActivityWatchClient:
             self.request_queue.start()
 
     def disconnect(self):
-        self.request_queue.stop()
-        self.request_queue.join()
+        """Persist observed heartbeat tails and stop the worker (not an HTTP drain).
 
-        # Throw away old thread object, create new one since same thread cannot be started twice
-        old_queue = self.request_queue
-        self.request_queue = RequestQueue(
-            self, persistqueue_path=old_queue.persistqueue_path
-        )
-        # Registrations survive the swap: a stop during bucket creation skips
-        # the remaining buckets, which the next connect() must still create.
-        self.request_queue._registered_buckets = list(old_queue._registered_buckets)
-        # Reset so warn-before-connect fires again if user calls queued ops before reconnecting
-        self._warned_queue_before_connect = False
+        Does not raise if storage rejects a pending heartbeat: it logs an
+        error, stops the worker, and keeps the unwritten intervals in memory so
+        a later disconnect() can retry. Stop heartbeat producers before calling
+        this method. This does not protect against abrupt process termination.
+        """
+        failed = False
+        try:
+            for bucket_id in list(self.last_heartbeat):
+                event = self.last_heartbeat[bucket_id]
+                endpoint = self._heartbeat_endpoints[bucket_id]
+                if self._queue_heartbeat(bucket_id, endpoint, event.to_json_dict()):
+                    del self.last_heartbeat[bucket_id]
+                    del self._heartbeat_endpoints[bucket_id]
+                else:
+                    failed = True
+        finally:
+            self.request_queue.stop()
+            if self.request_queue.ident is not None:
+                self.request_queue.join()
+
+            # Throw away old thread object, create new one since same thread cannot be started twice.
+            # Also do this after a failed write so reconnect() remains usable; the
+            # heartbeat caches above retain only the intervals still needing a write.
+            old_queue = self.request_queue
+            self.request_queue = RequestQueue(
+                self, persistqueue_path=old_queue.persistqueue_path
+            )
+            # Registrations survive the swap: a stop during bucket creation skips
+            # the remaining buckets, which the next connect() must still create.
+            self.request_queue._registered_buckets = list(
+                old_queue._registered_buckets
+            )
+            # Reset so warn-before-connect fires again if user calls queued ops before reconnecting
+            self._warned_queue_before_connect = False
+
+        if failed:
+            logger.error(
+                "Could not persist pending heartbeats; they stay in memory until "
+                "disconnect() is called again and are lost if the process exits"
+            )
 
     def wait_for_start(self, timeout: float = 10) -> None:
         """Wait for server info, limiting each attempt to the remaining budget.
@@ -822,6 +872,21 @@ def _retry_delay(response: req.Response) -> float:
     return max(RETRY_DELAY_DEFAULT, min(delay, RETRY_DELAY_MAX))
 
 
+def _get_data_dir_tolerating_race(module_name: str) -> str:
+    """Return the module data dir, tolerating a concurrent creation race.
+
+    aw_core.dirs.ensure_path_exists (released aw-core <= 0.5.18) does a
+    check-then-create, so a second watcher starting at the same moment can win
+    the mkdir and raise FileExistsError even though the directory now exists.
+    aw-core master fixes this (ActivityWatch/aw-core#228), but until a release
+    carrying it ships, retry once: the path exists after the race is lost.
+    """
+    try:
+        return get_data_dir(module_name)
+    except FileExistsError:
+        return get_data_dir(module_name)
+
+
 class RequestQueue(threading.Thread):
     """Used to asynchronously send heartbeats.
 
@@ -836,6 +901,8 @@ class RequestQueue(threading.Thread):
     # requests are kept in the queue and retried (dropped on anything else).
     # 503 in particular is sent by aw-server when the heartbeat lock times out.
     RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
+    # Statuses a reverse proxy sends while the server behind it is not up.
+    BACKEND_AWAY_STATUS_CODES = {502, 503, 504}
 
     def __init__(
         self,
@@ -847,6 +914,9 @@ class RequestQueue(threading.Thread):
         self.client = client
 
         self.connected = False
+        # Whether the last request got no answer. `connected` can't tell: with no
+        # registered buckets, reconnecting succeeds without asking the server.
+        self._unanswered = False
         self._stop_event = threading.Event()
 
         # Buckets that will have events queued to them, will be created if they don't exist
@@ -855,10 +925,9 @@ class RequestQueue(threading.Thread):
         self._attempt_reconnect_interval = 10
 
         if persistqueue_path is None:
-            data_dir = get_data_dir("aw-client")
+            data_dir = _get_data_dir_tolerating_race("aw-client")
             queued_dir = os.path.join(data_dir, "queued")
-            if not os.path.exists(queued_dir):
-                os.makedirs(queued_dir)
+            os.makedirs(queued_dir, exist_ok=True)
 
             profile = getattr(client, "profile", None)
             suffix = (
@@ -982,6 +1051,11 @@ class RequestQueue(threading.Thread):
 
         return self.connected
 
+    @property
+    def server_away(self) -> bool:
+        """Whether requests queued now will have to wait for the server."""
+        return self._unanswered or not self.connected
+
     def wait(self, seconds) -> bool:
         return self._stop_event.wait(seconds)
 
@@ -1025,6 +1099,7 @@ class RequestQueue(threading.Thread):
                 self.client._post(request.endpoint, request.data)
             else:
                 watcher_post(request.endpoint, request.data)
+            self._unanswered = False
         except (req.exceptions.ConnectionError, req.exceptions.Timeout):
             # Triggered by:
             #   - server not running (connection refused)
@@ -1032,6 +1107,7 @@ class RequestQueue(threading.Thread):
             # Keep the request in the queue and go back to waiting for the
             # server to become available (the run loop reconnects).
             self.connected = False
+            self._unanswered = True
             logger.warning(
                 "Connection refused or timeout, will queue requests until connection is available."
             )
@@ -1045,6 +1121,12 @@ class RequestQueue(threading.Thread):
             # False for any non-2xx status, so a plain `if e.response` never
             # matches an error response.
             response = e.response
+            # A reverse proxy answers 502/503/504 while aw-server is down (see
+            # wait_for_start), so those don't count as the server answering.
+            self._unanswered = (
+                response is None
+                or response.status_code in self.BACKEND_AWAY_STATUS_CODES
+            )
             status_code = response.status_code if response is not None else None
             if response is not None and status_code in self.RETRY_STATUS_CODES:
                 # Transient server-side problem (busy, overloaded, restarting

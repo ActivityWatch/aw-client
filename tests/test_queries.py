@@ -88,6 +88,9 @@ def _buckets(ds: Datastore) -> Dict[str, Dict[str, Any]]:
         ("Focus", "ä", "ä"),
         ("Focus", "😀", "😀"),
         ('Quoted "work"', r'Editor\s+"file"', 'Editor "file"'),
+        # A rule ending in a backslash used to escape the closing quote, so the
+        # whole generated query failed to parse (ActivityWatch/aw-client#190).
+        ("Drive C", r"C:\\", "C:\\"),
     ],
 )
 def test_canonical_category_roundtrip(datastore, builder, category, pattern, title):
@@ -488,7 +491,7 @@ def test_full_desktop_params_unchanged(monkeypatch, explicit_classes, with_brows
         bid_window='aw-watcher-window_"desk"',
         bid_afk='aw-watcher-afk_"desk"',
         bid_browsers=['aw-watcher-web-chrome_"desk"'] if with_browser else [],
-        classes=deepcopy(CLASSES) if explicit_classes else [],
+        classes=deepcopy(CLASSES) if explicit_classes else None,
         filter_classes=[["Work"]],
     )
     before = asdict(params)
@@ -549,7 +552,7 @@ def test_full_desktop_repeated_query_execution(
         bid_window=window,
         bid_afk=afk,
         bid_browsers=[browser] if with_browser else [],
-        classes=deepcopy(CLASSES) if explicit_classes else [],
+        classes=deepcopy(CLASSES) if explicit_classes else None,
         filter_classes=[["Work"]],
     )
     before = asdict(params)
@@ -780,3 +783,100 @@ def test_browser_bucket_alias_cross_fork_precedence(datastore):
         event["data"]["url"]: event["duration"].total_seconds()
         for event in result["browser"]["urls"]
     } == {"https://generic.test/page": 300, "https://dedicated.test/page": 300}
+
+
+def test_explicit_empty_classes_are_not_replaced_by_server_settings(monkeypatch):
+    def fail():
+        raise AssertionError("classes=[] must not fetch server settings")
+
+    monkeypatch.setattr("aw_client.queries.get_classes", fail)
+    params = DesktopQueryParams(bid_window="w", bid_afk="a", classes=[])
+
+    query = fullDesktopQuery(params)
+
+    assert params.classes == []
+    assert "categorize(events, [])" in query
+
+
+@pytest.mark.parametrize("builder", ["desktop", "android", "multidevice"])
+@pytest.mark.parametrize("source", ["explicit", "settings"])
+def test_empty_classes_query_execution(datastore, monkeypatch, builder, source):
+    def get_empty_classes():
+        if source == "explicit":
+            raise AssertionError("classes=[] must not fetch server settings")
+        return []
+
+    monkeypatch.setattr("aw_client.queries.get_classes", get_empty_classes)
+    _insert(
+        datastore,
+        "aw-watcher-window_desk",
+        "currentwindow",
+        "desk",
+        [(0, 10, {"app": "code", "title": "code"})],
+    )
+    _insert(
+        datastore,
+        "aw-watcher-afk_desk",
+        "afkstatus",
+        "desk",
+        [(0, 10, {"status": "not-afk"})],
+    )
+    _insert(
+        datastore,
+        "aw-watcher-android_phone",
+        "currentwindow",
+        "phone",
+        [(5, 15, {"app": "code", "title": "code"})],
+    )
+    hosts = multideviceHostParams(
+        _buckets(datastore), classes=[] if source == "explicit" else None
+    )
+    if builder == "desktop":
+        desktop = hosts[0]
+        assert isDesktopParams(desktop)
+        result = query2.query(
+            "test", fullDesktopQuery(desktop), _t(0), _t(15), datastore
+        )
+        events = result["events"]
+        assert result["window"]["duration"] == timedelta(minutes=10)
+        categories = result["window"]["cat_events"]
+        assert len(categories) == 1
+        assert categories[0]["data"]["$category"] == ["Uncategorized"]
+        assert _minutes(categories) == pytest.approx(10)
+    else:
+        fragment = (
+            canonicalMultideviceEvents(hosts)
+            if builder == "multidevice"
+            else canonicalEvents(hosts[1])
+        )
+        events = _run(datastore, fragment + "\nRETURN = events;")
+    assert events
+    assert all(e["data"]["$category"] == ["Uncategorized"] for e in events)
+    assert _minutes(events) == pytest.approx(15 if builder == "multidevice" else 10)
+    _assert_no_overlap(events)
+
+
+def test_always_active_pattern_ending_in_backslash_parses(datastore):
+    """A trailing backslash used to escape the closing quote of the pattern."""
+    desktop = DesktopQueryParams(
+        bid_window="aw-watcher-window_desk",
+        bid_afk="aw-watcher-afk_desk",
+        classes=CLASSES,
+        always_active_pattern=r"C:\\",
+    )
+    _insert(
+        datastore,
+        desktop.bid_window,
+        "currentwindow",
+        "desk",
+        [(0, 10, {"app": "C:\\", "title": "C:\\"})],
+    )
+    _insert(
+        datastore,
+        desktop.bid_afk,
+        "afkstatus",
+        "desk",
+        [(-30, -20, {"status": "afk"})],
+    )
+    events = _run(datastore, canonicalEvents(desktop) + "\nRETURN = events;")
+    assert _minutes(events) == pytest.approx(10)
