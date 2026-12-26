@@ -1,5 +1,6 @@
 """CLI category sources, with real Click callbacks and query builders."""
 
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -16,7 +17,10 @@ SAVED_CLASSES = [
 
 
 @pytest.mark.parametrize("command", ["report", "canonical"])
-@pytest.mark.parametrize("setting", [SAVED_CLASSES, None, [], "lookup-error"])
+@pytest.mark.parametrize(
+    "setting",
+    [SAVED_CLASSES, None, [], "lookup-error", '["Work"]', '[{"name": ["A"]}]'],
+)
 @pytest.mark.parametrize(
     "options, expected",
     [
@@ -72,6 +76,11 @@ def test_commands_resolve_categories_on_selected_client(
     if setting == SAVED_CLASSES:
         assert "CustomWork" in query
         assert "SyntheticEditor" in query
+    elif setting == []:
+        # An explicitly saved empty tree means "no categories", not defaults.
+        assert "CustomWork" not in query
+        assert "Google Docs|libreoffice|ReText" not in query
+        assert "categorize(events, [])" in query
     else:
         assert "CustomWork" not in query
         assert "Google Docs|libreoffice|ReText" in query
@@ -81,7 +90,25 @@ def test_commands_resolve_categories_on_selected_client(
 
 
 @pytest.mark.parametrize("standalone", [False, True])
-@pytest.mark.parametrize("setting", [SAVED_CLASSES, None, [], "lookup-error"])
+@pytest.mark.parametrize(
+    "setting",
+    [
+        SAVED_CLASSES,
+        json.dumps(SAVED_CLASSES),
+        None,
+        [],
+        "[]",
+        "not json",
+        {},
+        [1],
+        '["Work"]',
+        '[{"name": ["A"]}]',
+        [{"name": "Work", "rule": {}}],
+        [{"name": [1], "rule": {}}],
+        [{"name": ["Work"], "rule": None}],
+        "lookup-error",
+    ],
+)
 def test_get_classes_compatibility(monkeypatch, standalone, setting):
     client = Mock(spec=ActivityWatchClient)
     if setting == "lookup-error":
@@ -93,11 +120,14 @@ def test_get_classes_compatibility(monkeypatch, standalone, setting):
 
     actual = classes.get_classes() if standalone else classes.get_classes(client)
 
-    if setting == SAVED_CLASSES:
+    if setting in (SAVED_CLASSES, json.dumps(SAVED_CLASSES)):
         assert actual == [(SAVED_CLASSES[0]["name"], SAVED_CLASSES[0]["rule"])]
+    elif setting in ([], "[]"):
+        # An explicitly saved empty tree means "no categories", matching
+        # aw-webui and aw-server-rust (ActivityWatch/aw-server-rust#949).
+        assert actual == []
     else:
-        # Explicit empty settings have historically meant defaults, not an
-        # intentionally unclassified query. Preserve that public contract.
+        # Unset, invalid or unavailable settings fall back to the defaults.
         assert actual == classes.default_classes
     client.get_setting.assert_called_once_with("classes")
     assert factory.call_count == int(standalone)

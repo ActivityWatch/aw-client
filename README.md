@@ -31,6 +31,20 @@ To install from a cloned version:
 
 ## Usage
 
+### Graceful shutdown of queued heartbeats
+
+Stop heartbeat-producing threads before calling `disconnect()`.
+`disconnect()` (also called when leaving `with client:`) persists the final
+premerged heartbeat interval before stopping the queue worker. It preserves
+only activity already observed; it does not extend an interval to shutdown
+time or wait for the server to receive the queue. Abrupt termination such as
+SIGKILL or power loss can still lose heartbeat state held only in memory.
+
+If storage rejects a pending heartbeat, `disconnect()` stops the worker and
+logs an error without raising. Unwritten intervals remain in that client object
+for retry: recover storage and call `disconnect()` again before exiting.
+Successfully queued intervals are not queued a second time.
+
 For the CLI:
 
 ```
@@ -54,7 +68,37 @@ Commands:
   heartbeat  Send a heartbeat to bucket with ID `bucket_id` with JSON `data`
   query      Run a query in file at `path` on the server
   report     Generate an activity report
+  summary    Generate a bounded, privacy-safe activity summary without raw titles or URLs
 ```
+
+### Privacy-safe summaries
+
+The `summary` command aggregates data on the local ActivityWatch server and emits
+category, application, and optional domain totals. It never includes raw events,
+window titles, full URLs, document names, or message subjects in its output.
+
+```bash
+aw-client summary HOSTNAME --start 2026-08-17 --stop 2026-08-18
+aw-client summary HOSTNAME --start 2026-08-17 --stop 2026-08-18 --format json
+aw-client summary HOSTNAME --start 2026-08-17 --stop 2026-08-18 --format json --no-domains
+aw-client summary HOSTNAME --start 2026-08-17 --stop 2026-08-18 --format json --no-apps --no-domains
+```
+
+Browser buckets are scoped to `HOSTNAME`. Buckets that report no hostname (or
+`unknown`) cannot be attributed to a machine, so they are excluded by default — on a
+server collecting from several machines they may belong to a different host. A synced
+bucket (its name ends in `-synced-from-HOST`) counts for the machine it comes from. If you
+run a single-machine server and want those legacy buckets counted, opt in (only for
+browsers that have no bucket of `HOSTNAME`'s own):
+
+```bash
+aw-client summary HOSTNAME --start 2026-08-17 --stop 2026-08-18 --include-legacy-buckets
+```
+
+The JSON format is intended for bounded, review-before-send assistant workflows.
+Category names, application names, and domains can still be sensitive. Review the
+exact payload before sharing it with any third-party service, and use `--no-domains`
+or `--no-apps --no-domains` when those totals are unnecessary.
 
 
 ## Server URL configuration
@@ -94,6 +138,24 @@ Local API-key discovery and proxy bypass use the configured URL's actual host
 and port, not the default loopback address. Remote URLs do not receive a key
 read from the local server configuration.
 
+## Query categories: migration note
+
+`QueryParams`, `DesktopQueryParams` and `AndroidQueryParams` now default
+`classes` to `None`, meaning "fetch categories from server settings". Previously,
+`classes=[]` was also a fetch sentinel; it now explicitly means "no categories",
+so events receive `["Uncategorized"]`. This also applies when forwarding
+`classes` through `multideviceHostParams` and building multidevice queries.
+
+If your caller passes `classes=[]` to request server-side categories, omit the
+argument or pass `classes=None` instead. Code that reads `params.classes` before
+query construction must handle `None` rather than assuming it is iterable.
+Category filters still apply: `filter_classes=[["Work"]]` with `classes=[]`
+returns no events, while `filter_classes=[["Uncategorized"]]` selects them.
+
+`get_classes()` also preserves a stored empty list (including the JSON string
+`"[]"`) instead of substituting default rules. Missing, malformed or unavailable
+settings still fall back to defaults.
+
 ## Desktop-query browser buckets
 
 `fullDesktopQuery` recognizes dedicated `aw-watcher-web-chromium`, `-arc`,
@@ -108,6 +170,34 @@ bucket-presence precedence, not gap filling: if the dedicated bucket has no
 events for an interval, the generic bucket is not used for that fork during
 that interval. As before, the first supplied bucket for each browser is used;
 callers must select the appropriate host's buckets.
+
+## Persistent heartbeat queues and server destinations
+
+Pending heartbeats are isolated by client name, profile and effective server
+URL (scheme, hostname, port and reverse-proxy path prefix). URL host casing,
+implicit default ports and a trailing slash do not create a second queue.
+Different hostnames are kept separate even when DNS resolves them to the same
+machine; path case and escaping are preserved. Non-default destination names
+use a SHA-256 digest, not a raw URL or credentials.
+
+For compatibility, the default local destination (`http://127.0.0.1:5600`, port
+`5666` for the testing profile, no path prefix) keeps using the pre-upgrade
+queue directory. Before this change every destination shared that one queue, so
+the first client started for any other destination (a `localhost` hostname, a
+custom port, `baseurl` or named profile server) adopts the old backlog once, by
+renaming the directory to its own queue; nothing is copied, so the backlog is
+never replayed to two servers, and later starts reuse it. The old queue records
+no destination, so adoption goes to whichever non-default server starts first,
+which matches where a shared queue would have been drained before. Adoption and
+the default client's ownership marker are serialized by a lock file, so a live
+queue is never renamed out from under an open connection. If the rename fails
+(for example a permissions error) a warning is logged and the backlog stays in
+the old directory. An explicit `RequestQueue(..., persistqueue_path=...)`
+remains caller-owned, including responsibility for destination isolation.
+
+Do not run an old client release against the same queue directories while
+retargeting servers: old versions do not enforce this destination boundary.
+This change does not alter queue payloads, retry/drop policy or dispatch order.
 
 ## Debugging
 
