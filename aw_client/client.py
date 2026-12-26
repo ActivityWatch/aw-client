@@ -779,9 +779,7 @@ class ActivityWatchClient:
             )
             # Registrations survive the swap: a stop during bucket creation skips
             # the remaining buckets, which the next connect() must still create.
-            self.request_queue._registered_buckets = list(
-                old_queue._registered_buckets
-            )
+            self.request_queue._registered_buckets = list(old_queue._registered_buckets)
             # Reset so warn-before-connect fires again if user calls queued ops before reconnecting
             self._warned_queue_before_connect = False
 
