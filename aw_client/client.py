@@ -40,7 +40,7 @@ from aw_core.dirs import get_data_dir
 from aw_core.models import Event
 from aw_transform.heartbeats import heartbeat_merge
 
-from .config import load_config, load_local_server_api_key
+from .config import load_config, load_local_server_api_key, shipped_commit_interval
 from .profile import (
     DEFAULT_PROFILE,
     export_profile,
@@ -53,6 +53,12 @@ from .singleinstance import SingleInstance
 
 # Per-bucket cap on heartbeats held in memory while queue writes fail (e.g. disk full)
 _MAX_UNQUEUED_HEARTBEATS = 1000
+# Default commit interval while the server is away. Every commit becomes one
+# queued request that is replayed when the server returns, so committing every
+# few seconds turns days away into hours of catching up. This is also the most a
+# watcher loses when it is stopped without disconnect() (e.g. SIGTERM), so keep
+# it short.
+_OFFLINE_COMMIT_INTERVAL = 60.0
 
 # FIXME: This line is probably badly placed
 logging.getLogger("requests").setLevel(logging.WARNING)
@@ -287,6 +293,10 @@ class ActivityWatchClient:
         self.instance = SingleInstance(instance_name)
 
         self.commit_interval = client_config["commit_interval"]
+        # The longer offline interval replaces only the shipped default. A
+        # commit_interval set in aw-client.toml (e.g. 0, to lose nothing on a
+        # kill) is kept while the server is away too.
+        self._shipped_commit_interval = shipped_commit_interval(client_key)
 
         self.request_queue = RequestQueue(self)
         # Dict of each last heartbeat in each bucket
@@ -476,6 +486,13 @@ class ActivityWatchClient:
         _commit_interval = (
             commit_interval if commit_interval is not None else self.commit_interval
         )
+        if (
+            queued
+            and commit_interval is None
+            and self.commit_interval == self._shipped_commit_interval
+            and self.request_queue.server_away
+        ):
+            _commit_interval = max(_commit_interval, _OFFLINE_COMMIT_INTERVAL)
 
         if queued:
             self._warn_queue_before_connect()
@@ -786,6 +803,8 @@ class RequestQueue(threading.Thread):
     # requests are kept in the queue and retried (dropped on anything else).
     # 503 in particular is sent by aw-server when the heartbeat lock times out.
     RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
+    # Statuses a reverse proxy sends while the server behind it is not up.
+    BACKEND_AWAY_STATUS_CODES = {502, 503, 504}
 
     def __init__(
         self,
@@ -797,6 +816,9 @@ class RequestQueue(threading.Thread):
         self.client = client
 
         self.connected = False
+        # Whether the last request got no answer. `connected` can't tell: with no
+        # registered buckets, reconnecting succeeds without asking the server.
+        self._unanswered = False
         self._stop_event = threading.Event()
 
         # Buckets that will have events queued to them, will be created if they don't exist
@@ -929,6 +951,11 @@ class RequestQueue(threading.Thread):
 
         return self.connected
 
+    @property
+    def server_away(self) -> bool:
+        """Whether requests queued now will have to wait for the server."""
+        return self._unanswered or not self.connected
+
     def wait(self, seconds) -> bool:
         return self._stop_event.wait(seconds)
 
@@ -966,6 +993,7 @@ class RequestQueue(threading.Thread):
 
         try:
             self.client._post(request.endpoint, request.data)
+            self._unanswered = False
         except (req.exceptions.ConnectionError, req.exceptions.Timeout):
             # Triggered by:
             #   - server not running (connection refused)
@@ -973,6 +1001,7 @@ class RequestQueue(threading.Thread):
             # Keep the request in the queue and go back to waiting for the
             # server to become available (the run loop reconnects).
             self.connected = False
+            self._unanswered = True
             logger.warning(
                 "Connection refused or timeout, will queue requests until connection is available."
             )
@@ -986,6 +1015,12 @@ class RequestQueue(threading.Thread):
             # False for any non-2xx status, so a plain `if e.response` never
             # matches an error response.
             response = e.response
+            # A reverse proxy answers 502/503/504 while aw-server is down (see
+            # wait_for_start), so those don't count as the server answering.
+            self._unanswered = (
+                response is None
+                or response.status_code in self.BACKEND_AWAY_STATUS_CODES
+            )
             status_code = response.status_code if response is not None else None
             if response is not None and status_code in self.RETRY_STATUS_CODES:
                 # Transient server-side problem (busy, overloaded, restarting

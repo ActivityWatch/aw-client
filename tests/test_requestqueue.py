@@ -449,3 +449,48 @@ def test_shutdown_during_successful_send_still_acknowledges(tmp_path):
     assert rq._current is None
     restarted = _fresh_queue(MockClient(), tmp_path)
     assert restarted._get_next() is None
+
+
+def test_server_counts_as_away_until_a_request_is_answered():
+    """Without registered buckets, reconnecting never asks the server."""
+    client = MockClient()
+    rq = RequestQueue(client)  # type: ignore
+    assert rq._try_connect() and not rq.server_away
+
+    def refuse(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("refused")
+
+    answer = client._post
+    client._post = refuse  # type: ignore
+    rq.add_request("/api/0/buckets/test/heartbeat", {})
+    rq._dispatch_request()
+    assert rq._try_connect() and rq.connected
+    assert rq.server_away
+
+    client._post = answer  # type: ignore
+    rq._dispatch_request()
+    assert not rq.server_away
+
+
+@pytest.mark.parametrize(
+    "status_code, away", [(502, True), (503, True), (504, True), (500, False)]
+)
+def test_proxy_gateway_errors_count_as_server_away(status_code, away):
+    """Behind a reverse proxy a stopped aw-server answers 502/503/504."""
+    client = MockClient()
+    rq = RequestQueue(client)  # type: ignore
+    rq.wait = lambda seconds: False  # type: ignore  # skip the retry delay
+    assert rq._try_connect() and not rq.server_away
+
+    def gateway_error(*args, **kwargs):
+        raise _http_error(status_code)
+
+    answer = client._post
+    client._post = gateway_error  # type: ignore
+    rq.add_request("/api/0/buckets/test/heartbeat", {})
+    rq._dispatch_request()
+    assert rq.server_away is away
+
+    client._post = answer  # type: ignore
+    rq._dispatch_request()
+    assert not rq.server_away
