@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import textwrap
 
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,7 @@ import aw_client
 
 from . import queries
 from .classes import get_classes
+from .summary import build_summary, find_browser_buckets, format_summary
 
 now = datetime.now(timezone.utc)
 td1day = timedelta(days=1)
@@ -26,6 +28,20 @@ logger = logging.getLogger(__name__)
 
 class _Context:
     client: aw_client.ActivityWatchClient
+
+
+def _validate_request_timeout(
+    ctx: click.Context, param: click.Parameter, value: Optional[float]
+) -> Optional[float]:
+    """Reject non-finite/non-positive values at parse time, not in the client.
+
+    Click's FloatRange(min=0, min_open=True) accepts ``inf`` and ``nan``; the
+    client's _validate_timeout would then raise inside the group callback,
+    surfacing as an uncaught traceback instead of a usage error.
+    """
+    if value is not None and (not math.isfinite(value) or value <= 0):
+        raise click.BadParameter("must be a finite number greater than zero")
+    return value
 
 
 @click.group(
@@ -54,6 +70,13 @@ class _Context:
     default=None,
     help="Named instance profile. --testing is an alias for --profile testing.",
 )
+@click.option(
+    "--request-timeout",
+    default=None,
+    type=float,
+    callback=_validate_request_timeout,
+    help="Give up when the server sends nothing for this many seconds. No limit by default.",
+)
 @click.pass_context
 def main(
     ctx,
@@ -62,6 +85,7 @@ def main(
     host: Optional[str],
     port: Optional[int],
     profile: Optional[str],
+    request_timeout: Optional[float],
 ):
     ctx.obj = _Context()
     # default=None so `--port 5600` is a real override, not discarded as
@@ -72,6 +96,7 @@ def main(
         port=port,
         testing=testing,
         profile=profile,
+        request_timeout=request_timeout,
     )
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
 
@@ -123,7 +148,8 @@ def events(obj: _Context, bucket_id: str):
 @click.option(
     "--timezone",
     help="Time zone for start and stop options."
-    " Must be a valid IANA identifier like e.g. 'Europe/Warsaw'.",
+    " Must be a valid IANA identifier like e.g. 'Europe/Warsaw'."
+    " Defaults to the system time zone.",
 )
 @click.pass_obj
 def query(
@@ -145,6 +171,10 @@ def query(
             start = start.replace(tzinfo=zone_info)
         if stop.tzinfo is None:
             stop = stop.replace(tzinfo=zone_info)
+    if not start.tzinfo:
+        start = start.astimezone()
+    if not stop.tzinfo:
+        stop = stop.astimezone()
 
     result = obj.client.query(query, [(start, stop)], cache=cache or None, name=name)
     if _json:
@@ -248,12 +278,12 @@ def _parse_events(events: List[dict]) -> List[Event]:
 
 
 def print_top(events: List[Event], key=lambda e: e.data, title="Events", n=10):
-    print(f"Top {n} {title}" + (f" (out of {len(events)})" if len(events) > 10 else ""))
+    print(f"Top {n} {title}" + (f" (out of {len(events)})" if len(events) > n else ""))
     print(
         tabulate(
             [
                 (event.duration, key(event))
-                for event in sorted(events, key=lambda e: e.duration, reverse=True)[:10]
+                for event in sorted(events, key=lambda e: e.duration, reverse=True)[:n]
             ],
             headers=["Duration", "Key"],
         )
@@ -345,6 +375,110 @@ def canonical(
                 "Total duration:\t",
                 timedelta(seconds=sum(e["duration"] for e in period)),
             )
+
+
+@main.command(
+    help="Generate a bounded, privacy-safe activity summary without raw titles or URLs"
+)
+@click.argument("hostname")
+@click.option("--start", default=now - td1day, type=click.DateTime())
+@click.option("--stop", default=now, type=click.DateTime())
+@click.option("--limit", default=20, type=click.IntRange(min=1))
+@click.option(
+    "--format",
+    "output_format",
+    default="table",
+    type=click.Choice(["table", "json"]),
+    show_default=True,
+)
+@click.option(
+    "--include-apps/--no-apps",
+    default=True,
+    help="Include application-name totals",
+)
+@click.option(
+    "--include-domains/--no-domains",
+    default=True,
+    help="Include domain-only browser totals; full URLs are always omitted",
+)
+@click.option(
+    "--include-legacy-buckets",
+    is_flag=True,
+    default=False,
+    help=(
+        "Include browser buckets that report no hostname. Only safe on a "
+        "single-machine server; on a shared server they may belong to another host"
+    ),
+)
+@click.option(
+    "--timezone",
+    help="Time zone for start and stop options (for example, 'America/Chicago')",
+)
+@click.pass_obj
+def summary(
+    obj: _Context,
+    hostname: str,
+    start: datetime,
+    stop: datetime,
+    limit: int,
+    output_format: str,
+    include_apps: bool,
+    include_domains: bool,
+    include_legacy_buckets: bool,
+    timezone: Optional[str],
+):
+    if timezone:
+        zone_info = ZoneInfo(timezone)
+        start = start.replace(tzinfo=zone_info)
+        stop = stop.replace(tzinfo=zone_info)
+
+    if not start.tzinfo:
+        start = start.astimezone()
+    if not stop.tzinfo:
+        stop = stop.astimezone()
+    if stop <= start:
+        raise click.ClickException("--stop must be later than --start")
+
+    buckets = obj.client.get_buckets()
+    for watcher in ("aw-watcher-window", "aw-watcher-afk"):
+        if not any(bid.startswith(f"{watcher}_{hostname}") for bid in buckets):
+            known = sorted(
+                bid.split("_", 1)[1] for bid in buckets if bid.startswith(f"{watcher}_")
+            )
+            raise click.ClickException(
+                f"No data from {watcher} for '{hostname}'. "
+                f"Computers with data: {', '.join(known) or 'none'}"
+            )
+    # Also with --no-domains: a tab that plays sound counts as active, so the
+    # totals would change without the browser.
+    browser_buckets = find_browser_buckets(
+        buckets, hostname, include_legacy=include_legacy_buckets
+    )
+    params = queries.DesktopQueryParams(
+        bid_window=f"aw-watcher-window_{hostname}",
+        bid_afk=f"aw-watcher-afk_{hostname}",
+        bid_browsers=browser_buckets,
+        classes=get_classes(obj.client),
+    )
+    query = queries.privacySummary(params, limit=limit)
+    logger.debug("Query: \n" + queries.pretty_query(query))
+    result = obj.client.query(query, [(start, stop)])
+    if not result:
+        raise click.ClickException("ActivityWatch returned no summary data")
+
+    payload = build_summary(
+        result[0],
+        start,
+        stop,
+        include_apps=include_apps,
+        include_domains=include_domains,
+        limit=limit,
+        include_legacy_buckets=include_legacy_buckets,
+    )
+    if output_format == "json":
+        print(json.dumps(payload, indent=2))
+    else:
+        print(format_summary(payload))
 
 
 if __name__ == "__main__":

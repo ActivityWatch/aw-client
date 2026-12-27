@@ -1,9 +1,11 @@
 import base64
 import functools
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
+import math
 import os
 import socket
 import sqlite3
@@ -41,7 +43,7 @@ from aw_core.dirs import get_data_dir
 from aw_core.models import Event
 from aw_transform.heartbeats import heartbeat_merge
 
-from .config import load_config, load_local_server_api_key
+from .config import load_config, load_local_server_api_key, shipped_commit_interval
 from .profile import (
     DEFAULT_PROFILE,
     export_profile,
@@ -54,6 +56,12 @@ from .singleinstance import SingleInstance
 
 # Per-bucket cap on heartbeats held in memory while queue writes fail (e.g. disk full)
 _MAX_UNQUEUED_HEARTBEATS = 1000
+# Default commit interval while the server is away. Every commit becomes one
+# queued request that is replayed when the server returns, so committing every
+# few seconds turns days away into hours of catching up. This is also the most a
+# watcher loses when it is stopped without disconnect() (e.g. SIGTERM), so keep
+# it short.
+_OFFLINE_COMMIT_INTERVAL = 60.0
 
 # FIXME: This line is probably badly placed
 logging.getLogger("requests").setLevel(logging.WARNING)
@@ -227,6 +235,29 @@ def always_raise_for_request_errors(f: Callable[..., req.Response]):
     return g
 
 
+# Seconds without an answer after which a watcher gives up on a request and
+# tries again later, so that it can't hang on a server that went silent.
+DEFAULT_WATCHER_TIMEOUT = 10.0
+
+
+def _accepts_timeout(post: Callable[..., Any]) -> bool:
+    """Whether ``post`` takes a ``timeout`` keyword (a subclass may predate it)."""
+    try:
+        params = inspect.signature(post).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (p.name == "timeout" and p.kind in (p.KEYWORD_ONLY, p.POSITIONAL_OR_KEYWORD))
+        for p in params
+    )
+
+
+def _callers_limit(timeout: Optional[float]) -> Dict[str, Any]:
+    """The caller's limit, passed on only when there is one."""
+    return {} if timeout is None else {"timeout": timeout}
+
+
 class ActivityWatchClient:
     def __init__(
         self,
@@ -236,6 +267,7 @@ class ActivityWatchClient:
         port=None,
         protocol="http",
         profile: Optional[str] = None,
+        request_timeout: Optional[float] = None,
     ) -> None:
         """
         A handy wrapper around the aw-server REST API. The recommended way of interacting with the server.
@@ -259,6 +291,10 @@ class ActivityWatchClient:
         self.profile = resolved
         self.testing = is_testing(resolved)
 
+        # Limit for every request; None limits only what a watcher waits for.
+        self.request_timeout = (
+            None if request_timeout is None else self._validate_timeout(request_timeout)
+        )
         self.client_name = client_name
         self.client_hostname = socket.gethostname()
 
@@ -357,10 +393,15 @@ class ActivityWatchClient:
         self.instance = SingleInstance(instance_name)
 
         self.commit_interval = client_config["commit_interval"]
+        # The longer offline interval replaces only the shipped default. A
+        # commit_interval set in aw-client.toml (e.g. 0, to lose nothing on a
+        # kill) is kept while the server is away too.
+        self._shipped_commit_interval = shipped_commit_interval(client_key)
 
         self.request_queue = RequestQueue(self)
         # Dict of each last heartbeat in each bucket
         self.last_heartbeat = {}  # type: Dict[str, Event]
+        self._heartbeat_endpoints = {}  # type: Dict[str, str]
         # Committed heartbeats whose queue write failed, retried in order before the next commit.
         # Bounded so a sustained failure can't grow memory without limit; the oldest are dropped.
         self._unqueued_heartbeats = {}  # type: Dict[str, Deque[Tuple[str, dict]]]
@@ -370,6 +411,35 @@ class ActivityWatchClient:
     #
     #   Get/Post base requests
     #
+
+    @staticmethod
+    def _validate_timeout(timeout: float) -> float:
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("HTTP timeout must be finite and greater than zero")
+        return timeout
+
+    def _http_timeout(self, timeout: Optional[float]) -> Optional[float]:
+        """The caller's limit, or else the client's, which may be none at all."""
+        return (
+            self.request_timeout if timeout is None else self._validate_timeout(timeout)
+        )
+
+    @property
+    def _watcher_timeout(self) -> float:
+        """Limit for what a watcher waits for: heartbeats, buckets and get_info."""
+        if self.request_timeout is None:
+            return DEFAULT_WATCHER_TIMEOUT
+        return self.request_timeout
+
+    def _watcher_post(self, endpoint: str, data: Union[List[Any], Dict[str, Any]]):
+        """POST for a watcher, limited by ``_watcher_timeout``.
+
+        A subclass may override ``_post`` with the older signature, which has
+        no ``timeout`` parameter; it is called the way it always was.
+        """
+        if _accepts_timeout(self._post):
+            return self._post(endpoint, data, timeout=self._watcher_timeout)
+        return self._post(endpoint, data)
 
     def _url(self, endpoint: str):
         return f"{self.server_address}/api/0/{endpoint}"
@@ -398,7 +468,7 @@ class ActivityWatchClient:
             headers=self._headers(),
             proxies=self._proxies,
             auth=self._auth(),
-            timeout=timeout,
+            timeout=self._http_timeout(timeout),
         )
 
     @always_raise_for_request_errors
@@ -407,6 +477,8 @@ class ActivityWatchClient:
         endpoint: str,
         data: Union[List[Any], Dict[str, Any]],
         params: Optional[dict] = None,
+        *,
+        timeout: Optional[float] = None,
     ) -> req.Response:
         headers = self._headers(
             {"Content-type": "application/json", "charset": "utf-8"}
@@ -418,10 +490,13 @@ class ActivityWatchClient:
             params=params,
             proxies=self._proxies,
             auth=self._auth(),
+            timeout=self._http_timeout(timeout),
         )
 
     @always_raise_for_request_errors
-    def _delete(self, endpoint: str, data: Any = None) -> req.Response:
+    def _delete(
+        self, endpoint: str, data: Any = None, *, timeout: Optional[float] = None
+    ) -> req.Response:
         if data is None:
             data = {}
         headers = self._headers({"Content-type": "application/json"})
@@ -431,11 +506,14 @@ class ActivityWatchClient:
             headers=headers,
             proxies=self._proxies,
             auth=self._auth(),
+            timeout=self._http_timeout(timeout),
         )
 
     def get_info(self, timeout: Optional[float] = None):
         """Returns a dict currently containing the keys 'hostname' and 'testing'."""
         endpoint = "info"
+        if timeout is None:
+            timeout = self._watcher_timeout
         return self._get(endpoint, timeout=timeout).json()
 
     #
@@ -512,7 +590,7 @@ class ActivityWatchClient:
     def get_eventcount(
         self,
         bucket_id: str,
-        limit: int = -1,
+        limit: int = -1,  # has no effect, kept so that existing calls go on working
         start: Optional[datetime] = None,
         end: Optional[datetime] = None,
     ) -> int:
@@ -553,12 +631,20 @@ class ActivityWatchClient:
         _commit_interval = (
             commit_interval if commit_interval is not None else self.commit_interval
         )
+        if (
+            queued
+            and commit_interval is None
+            and self.commit_interval == self._shipped_commit_interval
+            and self.request_queue.server_away
+        ):
+            _commit_interval = max(_commit_interval, _OFFLINE_COMMIT_INTERVAL)
 
         if queued:
             self._warn_queue_before_connect()
             # Pre-merge heartbeats
             if bucket_id not in self.last_heartbeat:
                 self.last_heartbeat[bucket_id] = event
+                self._heartbeat_endpoints[bucket_id] = endpoint
                 return None
 
             last_heartbeat = self.last_heartbeat[bucket_id]
@@ -580,7 +666,8 @@ class ActivityWatchClient:
                     self.last_heartbeat[bucket_id] = merge
             else:
                 data = last_heartbeat.to_json_dict()
-                if not self._queue_heartbeat(bucket_id, endpoint, data):
+                previous_endpoint = self._heartbeat_endpoints[bucket_id]
+                if not self._queue_heartbeat(bucket_id, previous_endpoint, data):
                     # Can't merge with the new event, so hold the old one for retry.
                     unqueued = self._unqueued_heartbeats.setdefault(
                         bucket_id, deque(maxlen=_MAX_UNQUEUED_HEARTBEATS)
@@ -592,8 +679,9 @@ class ActivityWatchClient:
                                 f"Unqueued heartbeat buffer for {bucket_id} is full, dropping oldest heartbeats"
                             )
                         self._dropped_heartbeats[bucket_id] = dropped + 1
-                    unqueued.append((endpoint, data))
+                    unqueued.append((previous_endpoint, data))
                 self.last_heartbeat[bucket_id] = event
+            self._heartbeat_endpoints[bucket_id] = endpoint
         else:
             self._post(endpoint, event.to_json_dict())
 
@@ -629,7 +717,7 @@ class ActivityWatchClient:
                 "hostname": self.client_hostname,
                 "type": event_type,
             }
-            self._post(endpoint, data)
+            self._watcher_post(endpoint, data)
 
     def delete_bucket(self, bucket_id: str, force: bool = False):
         """Delete a bucket and all its events.
@@ -640,6 +728,11 @@ class ActivityWatchClient:
         and rejected the delete with 401 without it.
         """
         self._delete(f"buckets/{bucket_id}" + ("?force=1" if force else ""))
+        # Otherwise the next reconnect would create it again.
+        queue = self.request_queue
+        queue._registered_buckets = [
+            b for b in queue._registered_buckets if b.id != bucket_id
+        ]
 
     # @deprecated
     def setup_bucket(self, bucket_id: str, event_type: str):
@@ -647,15 +740,17 @@ class ActivityWatchClient:
 
     # Import & export
 
-    def export_all(self) -> dict:
-        return self._get("export").json()
+    def export_all(self, *, timeout: Optional[float] = None) -> dict:
+        return self._get("export", **_callers_limit(timeout)).json()
 
-    def export_bucket(self, bucket_id) -> dict:
-        return self._get(f"buckets/{bucket_id}/export").json()
+    def export_bucket(self, bucket_id, *, timeout: Optional[float] = None) -> dict:
+        endpoint = f"buckets/{bucket_id}/export"
+        return self._get(endpoint, **_callers_limit(timeout)).json()
 
-    def import_bucket(self, bucket: dict) -> None:
+    def import_bucket(self, bucket: dict, *, timeout: Optional[float] = None) -> None:
         endpoint = "import"
-        self._post(endpoint, {"buckets": {bucket["id"]: bucket}})
+        data = {"buckets": {bucket["id"]: bucket}}
+        self._post(endpoint, data, **_callers_limit(timeout))
 
     #
     #   Query (server-side transformation)
@@ -667,6 +762,8 @@ class ActivityWatchClient:
         timeperiods: List[Tuple[datetime, datetime]],
         name: Optional[str] = None,
         cache: Optional[bool] = None,
+        *,
+        timeout: Optional[float] = None,
     ) -> List[Any]:
         endpoint = "query/"
         params = {}  # type: Dict[str, Any]
@@ -697,7 +794,7 @@ class ActivityWatchClient:
             ],
             "query": query.split("\n"),
         }
-        response = self._post(endpoint, data, params=params)
+        response = self._post(endpoint, data, params=params, **_callers_limit(timeout))
         return response.json()
 
     #
@@ -729,25 +826,72 @@ class ActivityWatchClient:
             self.request_queue.start()
 
     def disconnect(self):
-        self.request_queue.stop()
-        self.request_queue.join()
+        """Persist observed heartbeat tails and stop the worker (not an HTTP drain).
 
-        # Throw away old thread object, create new one since same thread cannot be started twice
-        self.request_queue = RequestQueue(
-            self, persistqueue_path=self.request_queue.persistqueue_path
-        )
-        # Reset so warn-before-connect fires again if user calls queued ops before reconnecting
-        self._warned_queue_before_connect = False
+        Does not raise if storage rejects a pending heartbeat: it logs an
+        error, stops the worker, and keeps the unwritten intervals in memory so
+        a later disconnect() can retry. Stop heartbeat producers before calling
+        this method. This does not protect against abrupt process termination.
+        """
+        failed = False
+        try:
+            for bucket_id in list(self.last_heartbeat):
+                event = self.last_heartbeat[bucket_id]
+                endpoint = self._heartbeat_endpoints[bucket_id]
+                if self._queue_heartbeat(bucket_id, endpoint, event.to_json_dict()):
+                    del self.last_heartbeat[bucket_id]
+                    del self._heartbeat_endpoints[bucket_id]
+                else:
+                    failed = True
+        finally:
+            self.request_queue.stop()
+            if self.request_queue.ident is not None:
+                self.request_queue.join()
 
-    def wait_for_start(self, timeout: int = 10) -> None:
-        """Wait for the server to start by trying to get the server info."""
+            # Throw away old thread object, create new one since same thread cannot be started twice.
+            # Also do this after a failed write so reconnect() remains usable; the
+            # heartbeat caches above retain only the intervals still needing a write.
+            old_queue = self.request_queue
+            self.request_queue = RequestQueue(
+                self, persistqueue_path=old_queue.persistqueue_path
+            )
+            # Registrations survive the swap: a stop during bucket creation skips
+            # the remaining buckets, which the next connect() must still create.
+            self.request_queue._registered_buckets = list(old_queue._registered_buckets)
+            # Reset so warn-before-connect fires again if user calls queued ops before reconnecting
+            self._warned_queue_before_connect = False
+
+        if failed:
+            logger.error(
+                "Could not persist pending heartbeats; they stay in memory until "
+                "disconnect() is called again and are lost if the process exits"
+            )
+
+    def wait_for_start(self, timeout: float = 10) -> None:
+        """Wait for server info, limiting each attempt to the remaining budget.
+
+        Connect/read inactivity timeouts do not impose a total deadline on DNS,
+        redirects or a peer that keeps sending response bytes.
+        """
+        if math.isnan(timeout):
+            raise ValueError("wait_for_start timeout must not be NaN")
         deadline = monotonic() + timeout
         sleep_time = 0.1
         while True:
+            remaining = deadline - monotonic()
+            # Always attempt a probe, even once the budget is spent: the final
+            # attempt is what detects a server that came up during the last
+            # backoff interval (aw-client#132). Every probe gets at least a
+            # small floor timeout, so a sliver of remaining budget cannot hand
+            # the last attempt a ~1 ms timeout that a just-started server
+            # cannot meet. The call can therefore overrun by one connect plus
+            # one read floor timeout (~0.2 s at the default). This is the
+            # documented contract in README "HTTP timeouts"; do not skip the
+            # probe or the floor to save the overrun.
+            # Requests applies the scalar separately to connect and read.
+            probe_timeout = min(self._watcher_timeout, max(remaining / 2, 0.1))
             try:
-                # Bound each probe by the time left: a proxy can hold a request
-                # open far longer than the caller's timeout.
-                self.get_info(timeout=max(deadline - monotonic(), 0.1))
+                self.get_info(timeout=probe_timeout)
                 return
             except (
                 req.exceptions.ConnectionError,
@@ -804,6 +948,21 @@ def _retry_delay(response: req.Response) -> float:
     return max(RETRY_DELAY_DEFAULT, min(delay, RETRY_DELAY_MAX))
 
 
+def _get_data_dir_tolerating_race(module_name: str) -> str:
+    """Return the module data dir, tolerating a concurrent creation race.
+
+    aw_core.dirs.ensure_path_exists (released aw-core <= 0.5.18) does a
+    check-then-create, so a second watcher starting at the same moment can win
+    the mkdir and raise FileExistsError even though the directory now exists.
+    aw-core master fixes this (ActivityWatch/aw-core#228), but until a release
+    carrying it ships, retry once: the path exists after the race is lost.
+    """
+    try:
+        return get_data_dir(module_name)
+    except FileExistsError:
+        return get_data_dir(module_name)
+
+
 class RequestQueue(threading.Thread):
     """Used to asynchronously send heartbeats.
 
@@ -818,6 +977,8 @@ class RequestQueue(threading.Thread):
     # requests are kept in the queue and retried (dropped on anything else).
     # 503 in particular is sent by aw-server when the heartbeat lock times out.
     RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
+    # Statuses a reverse proxy sends while the server behind it is not up.
+    BACKEND_AWAY_STATUS_CODES = {502, 503, 504}
 
     def __init__(
         self,
@@ -829,6 +990,9 @@ class RequestQueue(threading.Thread):
         self.client = client
 
         self.connected = False
+        # Whether the last request got no answer. `connected` can't tell: with no
+        # registered buckets, reconnecting succeeds without asking the server.
+        self._unanswered = False
         self._stop_event = threading.Event()
 
         # Buckets that will have events queued to them, will be created if they don't exist
@@ -837,10 +1001,9 @@ class RequestQueue(threading.Thread):
         self._attempt_reconnect_interval = 10
 
         if persistqueue_path is None:
-            data_dir = get_data_dir("aw-client")
+            data_dir = _get_data_dir_tolerating_race("aw-client")
             queued_dir = os.path.join(data_dir, "queued")
-            if not os.path.exists(queued_dir):
-                os.makedirs(queued_dir)
+            os.makedirs(queued_dir, exist_ok=True)
 
             profile = getattr(client, "profile", None)
             suffix = (
@@ -948,6 +1111,8 @@ class RequestQueue(threading.Thread):
 
     def _create_buckets(self) -> None:
         for bucket in self._registered_buckets:
+            if self.should_stop():
+                break
             self.client.create_bucket(bucket.id, bucket.type)
 
     def _try_connect(self) -> bool:
@@ -961,6 +1126,11 @@ class RequestQueue(threading.Thread):
             self.connected = False
 
         return self.connected
+
+    @property
+    def server_away(self) -> bool:
+        """Whether requests queued now will have to wait for the server."""
+        return self._unanswered or not self.connected
 
     def wait(self, seconds) -> bool:
         return self._stop_event.wait(seconds)
@@ -997,8 +1167,15 @@ class RequestQueue(threading.Thread):
             self.wait(0.2)  # seconds to wait before re-polling the empty queue
             return
 
+        # Custom queue clients (no ActivityWatchClient base) have no watcher
+        # limit; call their `_post` as before.
+        watcher_post = getattr(self.client, "_watcher_post", None)
         try:
-            self.client._post(request.endpoint, request.data)
+            if watcher_post is None:
+                self.client._post(request.endpoint, request.data)
+            else:
+                watcher_post(request.endpoint, request.data)
+            self._unanswered = False
         except (req.exceptions.ConnectionError, req.exceptions.Timeout):
             # Triggered by:
             #   - server not running (connection refused)
@@ -1006,19 +1183,26 @@ class RequestQueue(threading.Thread):
             # Keep the request in the queue and go back to waiting for the
             # server to become available (the run loop reconnects).
             self.connected = False
+            self._unanswered = True
             logger.warning(
                 "Connection refused or timeout, will queue requests until connection is available."
             )
             # wait a bit before retrying, so we don't spam the server (or logs), see:
             #  - https://github.com/ActivityWatch/activitywatch/issues/815
             #  - https://github.com/ActivityWatch/activitywatch/issues/756#issuecomment-1266662861
-            sleep(0.5)
+            self.wait(0.5)
             return
         except req.RequestException as e:
             # NOTE: `e.response is not None` matters: Response.__bool__ is
             # False for any non-2xx status, so a plain `if e.response` never
             # matches an error response.
             response = e.response
+            # A reverse proxy answers 502/503/504 while aw-server is down (see
+            # wait_for_start), so those don't count as the server answering.
+            self._unanswered = (
+                response is None
+                or response.status_code in self.BACKEND_AWAY_STATUS_CODES
+            )
             status_code = response.status_code if response is not None else None
             if response is not None and status_code in self.RETRY_STATUS_CODES:
                 # Transient server-side problem (busy, overloaded, restarting
@@ -1048,7 +1232,7 @@ class RequestQueue(threading.Thread):
         self._task_done()
 
     def run(self) -> None:
-        self._stop_event.clear()
+        # A Thread can only start once; never erase a stop requested during bootstrap.
         while not self.should_stop():
             # Connect
             while not self._try_connect():
@@ -1094,7 +1278,8 @@ class RequestQueue(threading.Thread):
 
     def register_bucket(self, bucket_id: str, event_type: str) -> None:
         bucket = Bucket(bucket_id, event_type)
-        self._registered_buckets.append(bucket)
+        if bucket not in self._registered_buckets:
+            self._registered_buckets.append(bucket)
 
         if not self.connected:
             return

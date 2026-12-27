@@ -22,21 +22,23 @@ tests-mypy = ["mypy (>=1.11.1) ; platform_python_implementation == \"CPython\" a
 
 [[package]]
 name = "aw-core"
-version = "0.5.17"
+version = "0.6.0"
 description = "Core library for ActivityWatch"
 optional = false
 python-versions = "<4.0,>=3.8"
 groups = ["main"]
 files = [
-    {file = "aw_core-0.5.17-py3-none-any.whl", hash = "sha256:8c3dae7fddd23984f7711e4ff7933ba45ce25e5e416fdde4a9f1677e95c64feb"},
-    {file = "aw_core-0.5.17.tar.gz", hash = "sha256:f8ac5418d6a1de2b868bc75447d4d495aebc577a77eea56ba11dc2bde3771e27"},
+    {file = "aw_core-0.6.0-py3-none-any.whl", hash = "sha256:5daa0a60973431d333395252a93656342cfd42cb371efca1956c6e8132447fd3"},
+    {file = "aw_core-0.6.0.tar.gz", hash = "sha256:5c4cd2849e69bc16f789d21e12b1ca7c73fbc44a9293c34a0f9303e6ac84f2d5"},
 ]
 
 [package.dependencies]
+click = "*"
 deprecation = "*"
+idna = ">=3.0"
 iso8601 = "*"
 jsonschema = ">=4.3,<5.0"
-peewee = "==3.*"
+peewee = ">=3.0.0,<5.0.0"
 platformdirs = "3.10"
 rfc3339-validator = ">=0.1.4,<0.2.0"
 strict-rfc3339 = ">=0.7,<0.8"
@@ -1122,4 +1124,4 @@ type = ["pytest-mypy"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.8"
-content-hash = "e87cbf6c08548e70612d93c26f0f22e1e5f77ba8a49752dc82734238ebeba3bf"
+content-hash = "a2e78daab685b54334291a946f6b7e8b576bcfa14303c7ce29e01ea3428fc3e8"
