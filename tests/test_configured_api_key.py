@@ -66,13 +66,30 @@ def test_netrc_does_not_replace_the_key(config, monkeypatch, tmp_path):
     assert _sent_authorization(client, monkeypatch) == "Bearer remote-key"
 
 
-@pytest.mark.parametrize(
-    "override", [{"host": "other.example.com"}, {"port": 5666}, {"testing": True}]
-)
-def test_key_is_not_sent_to_another_server(config, monkeypatch, override):
-    config["server"]["api_key"] = "remote-key"
-    client = ActivityWatchClient("key-test", **override)
+@pytest.mark.parametrize("testing", [False, True])
+@pytest.mark.parametrize("override", [{"host": "other.example.com"}, {"port": 5677}])
+def test_key_is_not_sent_to_another_server(config, monkeypatch, testing, override):
+    section = "server-testing" if testing else "server"
+    config[section]["api_key"] = "remote-key"
+    client = ActivityWatchClient("key-test", testing=testing, **override)
     assert _sent_authorization(client, monkeypatch) is None
+
+
+def test_testing_selects_its_own_key(config, monkeypatch):
+    config["server"]["api_key"] = "normal-key"
+    client = ActivityWatchClient("key-test", testing=True)
+    assert _sent_authorization(client, monkeypatch) is None
+    config["server-testing"]["api_key"] = "testing-key"
+    client = ActivityWatchClient("key-test", testing=True)
+    assert _sent_authorization(client, monkeypatch) == "Bearer testing-key"
+
+
+@pytest.mark.parametrize("key", ["key\nnext-line", "key\rnext-line"])
+def test_malformed_key_is_reported_at_construction(config, key):
+    config["server"]["api_key"] = key
+    with pytest.raises(ValueError, match="api_key") as exc:
+        ActivityWatchClient("key-test")
+    assert key not in str(exc.value)
 
 
 def test_overridden_local_server_still_gets_its_own_key(config, monkeypatch):

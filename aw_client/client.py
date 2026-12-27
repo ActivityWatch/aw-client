@@ -342,6 +342,8 @@ class ActivityWatchClient:
             server_port = port or server_config.get("port", _config["server"]["port"])
             self.server_address = f"{protocol}://{server_host}:{server_port}"
         configured_api_key = str(server_config.get("api_key") or "")
+        if "\r" in configured_api_key or "\n" in configured_api_key:
+            raise ValueError("api_key in aw-client.toml must not contain line breaks")
         self._basic_auth = _basic_auth_header(server_config)
         if self._basic_auth and configured_api_key:
             raise ValueError(
