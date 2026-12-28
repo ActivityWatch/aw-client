@@ -1,5 +1,6 @@
 """What the server has must not stay readable in the watcher's own queue files."""
 
+import shutil
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -60,14 +61,16 @@ def test_sent_titles_leave_the_files(queue, path):
     assert _eventually(lambda: not _on_disk(path))
 
 
-def test_titles_an_older_version_left_are_wiped_at_the_start(path):
+def test_titles_an_older_version_left_are_wiped_at_the_start(tmp_path, path):
     old = persistqueue.FIFOSQLiteQueue(
-        str(path), multithreading=True, auto_commit=False
+        str(tmp_path / "old"), multithreading=True, auto_commit=False
     )
     for i in range(50):
         old.put(QueuedRequest(ENDPOINT, {"title": f"SECRETCLIENT {i}"}))
         old.get()
         old.task_done()
+    # As after a kill: a clean close may tidy up, depending on the SQLite build.
+    shutil.copytree(tmp_path / "old", path)
     old.close()
     assert _on_disk(path)
 
