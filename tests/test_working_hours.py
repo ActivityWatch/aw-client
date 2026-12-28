@@ -137,3 +137,42 @@ def test_sheets_calendar_resume_and_future_skip(monkeypatch, day, empty, hour, o
         [str(append_start + timedelta(days=i)), 0.0]
         for i in range((append_stop - append_start).days + 1)
     ]
+
+
+@pytest.mark.parametrize(
+    "hostnames, expected",
+    [
+        ({"firefox": "laptop", "chrome": "other"}, ["firefox"]),
+        ({"firefox": "laptop", "chrome": "unknown"}, ["firefox"]),
+        ({"firefox": "unknown", "chrome": "other"}, ["firefox"]),
+        ({"firefox": "laptop", "chrome": None}, ["firefox"]),
+        ({"chrome": "other"}, []),
+    ],
+)
+def test_sound_in_a_browser_tab_counts(monkeypatch, hostnames, expected):
+    queries = []
+
+    class Client:
+        def __init__(self, **_):
+            pass
+
+        def get_buckets(self):
+            buckets = {}
+            for browser, hostname in hostnames.items():
+                id = f"aw-watcher-web-{browser}"
+                buckets[id] = {"id": id, "type": "web.tab.current"}
+                if hostname:
+                    buckets[id]["hostname"] = hostname
+            return buckets
+
+        def query(self, query, timeperiods):
+            queries.append(query)
+            return []
+
+    module = load("working_hours")
+    monkeypatch.setattr(module.aw_client, "ActivityWatchClient", Client)
+    module.query("report", [], "laptop")
+
+    assert ('"audible", [true]' in queries[0]) == bool(expected)
+    for browser in hostnames:
+        assert (f"aw-watcher-web-{browser}" in queries[0]) == (browser in expected)
