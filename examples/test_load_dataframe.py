@@ -1,5 +1,7 @@
 """Offline coverage for the dataframe example."""
 
+from typing import Any
+
 import pandas as pd
 import pytest
 
@@ -56,6 +58,7 @@ def test_empty_and_ordinary_results(monkeypatch, tmp_path, export, empty):
         ({"firefox": "laptop", "chrome": "unknown"}, ["firefox"]),
         ({"firefox": "unknown", "chrome": "other"}, ["firefox"]),
         ({"chrome": "other"}, []),
+        ({"firefox": "laptop", "chrome": None}, ["firefox"]),
     ],
 )
 def test_query_uses_saved_categories_and_browsers(monkeypatch, hostnames, expected):
@@ -70,6 +73,9 @@ def test_query_uses_saved_categories_and_browsers(monkeypatch, hostnames, expect
                 for browser, hostname in hostnames.items()
             }
             window = "aw-watcher-window_laptop"
+            for bucket in buckets.values():
+                if bucket["hostname"] is None:
+                    del bucket["hostname"]
             buckets[window] = {
                 "id": window,
                 "type": "currentwindow",
@@ -82,7 +88,8 @@ def test_query_uses_saved_categories_and_browsers(monkeypatch, hostnames, expect
     saved = [(["My own category"], {"type": "regex", "regex": "report"})]
     monkeypatch.setattr(load_dataframe, "get_classes", lambda: saved)
 
-    query = load_dataframe.build_query(Client())
+    client: Any = Client()
+    query = load_dataframe.build_query(client)
 
     assert "My own category" in query
     assert "Social Media" not in query  # one of the built-in categories

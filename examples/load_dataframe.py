@@ -27,9 +27,10 @@ def categories() -> Any:
 
 def browser_buckets(aw: ActivityWatchClient, hostname: str) -> List[str]:
     buckets = [b for b in aw.get_buckets().values() if b["type"] == "web.tab.current"]
-    own = [b["id"] for b in buckets if b["hostname"] == hostname]
-    # Older versions of the browser extension didn't know the computer's name
-    return own or [b["id"] for b in buckets if b["hostname"] == "unknown"]
+    own = [b["id"] for b in buckets if b.get("hostname") == hostname]
+    # Older versions of the browser extension didn't know the computer's name.
+    # Same rule as the Activity page: only when no bucket has this computer's.
+    return own or [b["id"] for b in buckets if b.get("hostname") == "unknown"]
 
 
 def build_query(aw: ActivityWatchClient) -> str:
