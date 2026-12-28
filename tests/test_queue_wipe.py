@@ -61,7 +61,7 @@ def test_sent_titles_leave_the_files(queue, path):
     assert _eventually(lambda: not _on_disk(path))
 
 
-def test_titles_an_older_version_left_are_wiped_at_the_start(tmp_path, path):
+def test_an_older_versions_leftovers_go_without_a_server(tmp_path, path):
     old = persistqueue.FIFOSQLiteQueue(
         str(tmp_path / "old"), multithreading=True, auto_commit=False
     )
@@ -75,12 +75,28 @@ def test_titles_an_older_version_left_are_wiped_at_the_start(tmp_path, path):
     assert _on_disk(path)
 
     rq = RequestQueue(Client(), persistqueue_path=str(path))  # type: ignore
+    rq._try_connect = lambda: False  # type: ignore
     rq.start()
     try:
         assert _eventually(lambda: not _on_disk(path))
     finally:
         rq.stop()
         rq.join()
+
+
+def test_a_stop_wipes_what_was_sent_and_keeps_what_waits(queue, path):
+    queue._try_connect = lambda: False
+    queue._attempt_reconnect_interval = 0.01
+    for title in ("SECRETCLIENT", "waiting"):
+        assert queue.add_request(ENDPOINT, {"title": title})
+    queue._get_next()
+    queue._task_done()
+    assert _on_disk(path)
+    queue.start()
+    queue.stop()
+    queue.join()
+    assert not _on_disk(path)
+    assert queue._get_next().data == {"title": "waiting"}
 
 
 def test_unsent_requests_survive_a_stop(queue, path):

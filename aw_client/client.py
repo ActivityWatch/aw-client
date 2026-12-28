@@ -983,6 +983,7 @@ class RequestQueue(threading.Thread):
 
     # How often sent requests are wiped from the queue's files, at most.
     WIPE_INTERVAL = 60.0
+    WIPE_MAX_WAITING = 100
 
     def __init__(
         self,
@@ -1075,8 +1076,7 @@ class RequestQueue(threading.Thread):
         )
         self._current = None  # type: Optional[QueuedRequest]
         self._queue_write_failing = False
-        # An earlier run may have left sent requests in the files.
-        self._wipe_needed = True
+        self._wipe_needed = False
         self._last_wipe = float("-inf")
 
     def _get_next(self) -> Optional[QueuedRequest]:
@@ -1123,9 +1123,11 @@ class RequestQueue(threading.Thread):
 
         SQLite only marks deleted rows as free, and the write-ahead log keeps a
         copy. Window titles stayed readable there after the user had deleted
-        them on the server. Only call this when the queue is empty: then the
-        file is tiny, and rewriting it costs nothing.
+        them on the server. Requests that still wait are kept. With many of
+        them, after a long time offline, rewriting the file is not worth it yet.
         """
+        if self._persistqueue.qsize() > self.WIPE_MAX_WAITING:
+            return
         self._last_wipe = monotonic()
         queue = self._persistqueue
         conn = cast(sqlite3.Connection, queue._putter)
@@ -1136,6 +1138,7 @@ class RequestQueue(threading.Thread):
                 self._wipe_needed = bool(busy)
         except sqlite3.Error as e:
             logger.debug(f"Could not wipe sent requests, will retry: {e}")
+            self._wipe_needed = True
 
     def _create_buckets(self) -> None:
         for bucket in self._registered_buckets:
@@ -1265,6 +1268,9 @@ class RequestQueue(threading.Thread):
         self._task_done()
 
     def run(self) -> None:
+        # Before connecting: the server may be away for long.
+        self._wipe_sent()
+
         # A Thread can only start once; never erase a stop requested during bootstrap.
         while not self.should_stop():
             # Connect
@@ -1279,8 +1285,7 @@ class RequestQueue(threading.Thread):
             while self.connected and not self.should_stop():
                 self._dispatch_request()
 
-        if self._persistqueue.qsize() == 0 and self._current is None:
-            self._wipe_sent()
+        self._wipe_sent()
 
     def stop(self) -> None:
         self._stop_event.set()
