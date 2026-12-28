@@ -1140,6 +1140,10 @@ class RequestQueue(threading.Thread):
             logger.debug(f"Could not wipe sent requests, will retry: {e}")
             self._wipe_needed = True
 
+    def _wipe_if_due(self) -> None:
+        if self._wipe_needed and monotonic() - self._last_wipe >= self.WIPE_INTERVAL:
+            self._wipe_sent()
+
     def _create_buckets(self) -> None:
         for bucket in self._registered_buckets:
             if self.should_stop():
@@ -1195,11 +1199,7 @@ class RequestQueue(threading.Thread):
     def _dispatch_request(self) -> None:
         request = self._get_next()
         if not request:
-            if (
-                self._wipe_needed
-                and monotonic() - self._last_wipe >= self.WIPE_INTERVAL
-            ):
-                self._wipe_sent()
+            self._wipe_if_due()
             self.wait(0.2)  # seconds to wait before re-polling the empty queue
             return
 
@@ -1278,6 +1278,8 @@ class RequestQueue(threading.Thread):
                 logger.warning(
                     f"Not connected to server, {self._persistqueue.qsize()} requests in queue"
                 )
+                # What was sent before the server went away
+                self._wipe_if_due()
                 if self.wait(self._attempt_reconnect_interval):
                     break
 

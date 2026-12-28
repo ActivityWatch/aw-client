@@ -1,11 +1,13 @@
 """What the server has must not stay readable in the watcher's own queue files."""
 
 import shutil
+import threading
 from pathlib import Path
 from time import monotonic, sleep
 
 import persistqueue
 import pytest
+import requests as req
 from aw_client.client import QueuedRequest, RequestQueue
 
 ENDPOINT = "buckets/window/heartbeat?pulsetime=1"
@@ -26,7 +28,12 @@ class Client:
 
 
 def _on_disk(path: Path) -> bool:
-    return any(b"SECRETCLIENT" in f.read_bytes() for f in path.iterdir())
+    # The -shm file is only an index of the log, and Windows locks it while in use.
+    return any(
+        b"SECRETCLIENT" in f.read_bytes()
+        for f in path.iterdir()
+        if not f.name.endswith("-shm")
+    )
 
 
 def _eventually(condition) -> bool:
@@ -85,18 +92,43 @@ def test_an_older_versions_leftovers_go_without_a_server(tmp_path, path):
 
 
 def test_a_stop_wipes_what_was_sent_and_keeps_what_waits(queue, path):
-    queue._try_connect = lambda: False
+    connecting = threading.Event()
+    queue._try_connect = connecting.set  # returns None: no connection
     queue._attempt_reconnect_interval = 0.01
     for title in ("SECRETCLIENT", "waiting"):
         assert queue.add_request(ENDPOINT, {"title": title})
+    queue.start()
+    # The wipe at the start is over, so the one at the stop has to do it
+    assert connecting.wait(10)
     queue._get_next()
     queue._task_done()
     assert _on_disk(path)
-    queue.start()
     queue.stop()
     queue.join()
     assert not _on_disk(path)
     assert queue._get_next().data == {"title": "waiting"}
+
+
+def test_sent_titles_go_while_the_server_is_away(queue, path):
+    queue._attempt_reconnect_interval = 0.01
+    queue.WIPE_INTERVAL = 0.5
+    away = False
+
+    def post(endpoint, data):
+        nonlocal away
+        if away:
+            raise req.exceptions.ConnectionError
+        # The server goes away right after the first request
+        away = True
+        queue._try_connect = lambda: False
+
+    queue.client._post = post
+    for title in ("SECRETCLIENT", "waiting"):
+        assert queue.add_request(ENDPOINT, {"title": title})
+    queue.start()
+    assert _eventually(lambda: away and not queue.connected)
+    assert _eventually(lambda: not _on_disk(path))
+    assert queue._current.data == {"title": "waiting"}
 
 
 def test_unsent_requests_survive_a_stop(queue, path):
