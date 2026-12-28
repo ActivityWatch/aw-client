@@ -1,25 +1,45 @@
 """
 Load ActivityWatch data into a dataframe, and export as CSV.
+
+Uses your own categories, and counts a browser tab that plays sound as active
+time, like the Activity page does.
 """
 
 import os
 import socket
 from datetime import datetime, timedelta, timezone
+from typing import Any, List
 
 import iso8601
 import pandas as pd
 from aw_client import ActivityWatchClient
-from aw_client.classes import default_classes
+from aw_client.classes import default_classes, get_classes
 from aw_client.queries import DesktopQueryParams, canonicalEvents
 
 
-def build_query() -> str:
+def categories() -> Any:
+    """The categories you have set up, or the default ones"""
+    try:
+        return get_classes()
+    except TypeError:  # aw-client 0.5.15, as long as you haven't saved any
+        return default_classes
+
+
+def browser_buckets(aw: ActivityWatchClient, hostname: str) -> List[str]:
+    buckets = [b for b in aw.get_buckets().values() if b["type"] == "web.tab.current"]
+    own = [b["id"] for b in buckets if b["hostname"] == hostname]
+    # Older versions of the browser extension didn't know the computer's name
+    return own or [b["id"] for b in buckets if b["hostname"] == "unknown"]
+
+
+def build_query(aw: ActivityWatchClient) -> str:
     hostname = "fakedata" if os.getenv("CI") else socket.gethostname()
     canonicalQuery = canonicalEvents(
         DesktopQueryParams(
             bid_window=f"aw-watcher-window_{hostname}",
             bid_afk=f"aw-watcher-afk_{hostname}",
-            classes=default_classes,
+            classes=categories(),
+            bid_browsers=browser_buckets(aw, hostname),
         )
     )
     return f"""
@@ -34,7 +54,7 @@ def main() -> None:
 
     aw = ActivityWatchClient()
     print("Querying...")
-    query = build_query()
+    query = build_query(aw)
     data = aw.query(query, [(now - td30d, now)])
 
     events = [
