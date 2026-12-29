@@ -311,6 +311,20 @@ def test_damaged_newest_destination_event_retains_source(change, copied_before):
     assert "source" in ds.buckets()
 
 
+@pytest.mark.parametrize("grown", [0, 1])
+@pytest.mark.parametrize("lost", [False, True])
+def test_two_newest_destination_events_with_the_same_start(grown, lost):
+    """Either can be the one a watcher extends, but none may disappear."""
+    start = T0 + timedelta(hours=2)
+    before = [Event(timestamp=start, duration=d, data={"a": 1}) for d in (10, 40)]
+    after = merge.copy_events_without_ids(before)
+    after[grown].duration += timedelta(seconds=5)
+    if lost:
+        del after[1 - grown]
+    assert merge.is_preserved(before, [], after) != lost
+    assert merge.is_preserved(before[::-1], [], after) != lost
+
+
 def test_without_counts_equal_events():
     event = Event(timestamp=T0, duration=1, data={"title": "twice"})
     assert merge.without([event, event], [event]) == [event]

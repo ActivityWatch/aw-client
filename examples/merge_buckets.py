@@ -70,20 +70,20 @@ def is_preserved(before: List[Event], copied: List[Event], after: List[Event]) -
     """Whether after has all events of before and copied.
 
     A running watcher keeps extending the newest event of before, so that one may
-    have become longer.
+    have become longer. If several start last, it can be any one of them.
     """
-    before = sorted(before, key=lambda event: event.timestamp)
-    expected = before[:-1] + copied
-    if without(expected, after):
+    expected = before + copied
+    missing = without(expected, after)
+    if not missing:
+        return True
+    if len(missing) > 1 or not before:
         return False
-    return all(
-        any(
-            event.timestamp == newest.timestamp
-            and event.data == newest.data
-            and event.duration >= newest.duration
-            for event in after
-        )
-        for newest in before[-1:]
+    old = missing[0]
+    return old.timestamp == max(event.timestamp for event in before) and any(
+        event.timestamp == old.timestamp
+        and event.data == old.data
+        and event.duration >= old.duration
+        for event in without(after, expected)
     )
 
 
