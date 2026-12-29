@@ -228,7 +228,8 @@ def test_lost_destination_event_retains_source(tmp_path):
                 (e for e in ds[bid].get() if e.data["title"] == "destination-0"),
                 key=lambda e: e.timestamp,
             )
-            assert ds[bid].delete(oldest.id)
+            deleted = ds[bid].delete(oldest.id)
+            assert deleted
 
     output = _run_main(LosesOldest(ds), iter(["source", "destination", "y"]))
     assert "source bucket retained" in output
@@ -263,6 +264,51 @@ def test_source_still_being_written_is_not_deleted(written_before_answer, copied
     assert "still writing to the source" in output
     assert len(ds["source"].get()) == 3
     assert len(ds["destination"].get()) == 2 + copied
+
+
+@pytest.mark.parametrize("ended_ago, deleted", [(5, False), (110, False), (130, True)])
+def test_source_with_a_recent_event_is_not_deleted(ended_ago, deleted):
+    """A watcher holds its latest heartbeats back, so no read shows them yet."""
+    ds = Datastore(MemoryStorage, testing=True)
+    _seed(ds)
+    start = datetime.now(timezone.utc) - timedelta(seconds=ended_ago + 60)
+    ds["source"].insert(Event(timestamp=start, duration=60, data={"title": "live"}))
+    client = StorageClient(ds)
+    output = _run_main(client, iter(["source", "destination", "y", "y"]))
+    assert ("source" not in ds.buckets()) == deleted
+    assert ("still writing to the source" in output) != deleted
+    assert client.insert_calls == int(deleted)
+
+
+@pytest.mark.parametrize("change", ["removed", "shortened", "other data"])
+@pytest.mark.parametrize("copied_before", [False, True])
+def test_damaged_newest_destination_event_retains_source(change, copied_before):
+    ds = Datastore(MemoryStorage, testing=True)
+    _seed(ds)
+    if copied_before:
+        # The newest event is in both buckets, as after an earlier run.
+        both = Event(
+            timestamp=T0 + timedelta(hours=2), duration=30, data={"title": "x"}
+        )
+        for bucket in ("source", "destination"):
+            ds[bucket].insert(merge.copy_events_without_ids([both]))
+
+    class DamagesNewest(StorageClient):
+        def insert_events(self, bid: str, events: list[Event]):
+            newest = ds[bid].get(limit=1)[0]
+            if change == "removed":
+                ds[bid].delete(newest.id)
+            elif change == "shortened":
+                newest.duration = timedelta(seconds=1)
+                ds[bid].replace_last(newest)
+            else:
+                newest.data = {"title": "changed"}
+                ds[bid].replace_last(newest)
+            super().insert_events(bid, events)
+
+    output = _run_main(DamagesNewest(ds), iter(["source", "destination", "y"]))
+    assert "source bucket retained" in output
+    assert "source" in ds.buckets()
 
 
 def test_without_counts_equal_events():

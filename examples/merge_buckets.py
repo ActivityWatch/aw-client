@@ -1,12 +1,17 @@
 import argparse
 import json
+import sys
 from collections import Counter
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Sequence
 
 import aw_client
 from aw_core.models import Event
 from aw_transform.filter_period_intersect import _intersecting_eventpairs
+
+# Watchers send what they record only every 10 seconds, the browser extension
+# every minute. A bucket whose last event is newer than this may be in use.
+QUIET = timedelta(minutes=2)
 
 
 def copy_events_without_ids(events: Sequence[Event]) -> List[Event]:
@@ -46,14 +51,40 @@ def without(events: Sequence[Event], others: Sequence[Event]) -> List[Event]:
 
 
 def still_written_to(aw, bucket_id: str, events: Sequence[Event]) -> bool:
-    """Whether the bucket has changed since its events were read."""
-    if not without(aw.get_events(bucket_id), events):
+    """Whether the bucket has changed since its events were read, or may soon."""
+    now = datetime.now(timezone.utc)
+    current = aw.get_events(bucket_id)
+    recent = any(abs(now - (e.timestamp + e.duration)) < QUIET for e in current)
+    if not recent and not without(current, events):
         return False
-    print("A watcher is still writing to the source bucket; source bucket retained.")
-    print("If that is the old name, restart ActivityWatch and run this again.")
+    print("A watcher is still writing to the source bucket, or was until just now;")
+    print("source bucket retained.")
+    print("If that is the old name, restart ActivityWatch, wait two minutes and")
+    print("run this again.")
     print("If it is the name in use now, make it the destination.")
     print("Exiting")
     return True
+
+
+def is_preserved(before: List[Event], copied: List[Event], after: List[Event]) -> bool:
+    """Whether after has all events of before and copied.
+
+    A running watcher keeps extending the newest event of before, so that one may
+    have become longer.
+    """
+    before = sorted(before, key=lambda event: event.timestamp)
+    expected = before[:-1] + copied
+    if without(expected, after):
+        return False
+    return all(
+        any(
+            event.timestamp == newest.timestamp
+            and event.data == newest.data
+            and event.duration >= newest.duration
+            for event in after
+        )
+        for newest in before[-1:]
+    )
 
 
 def main():
@@ -87,7 +118,7 @@ def main():
     dest_id = input("Destination bucket ID (the name in use now): ")
     if src_id == dest_id:
         print("That is the same bucket twice, exiting.")
-        exit(1)
+        sys.exit(1)
 
     src_events = aw.get_events(src_id)
     print(f"✓ src events: {len(src_events)}")
@@ -109,7 +140,7 @@ def main():
         print(
             f"Buckets had overlap ({total_overlap} out of {total_duration_src}), can't safely merge, exiting."
         )
-        exit(1)
+        sys.exit(1)
     print("No overlap detected, continuing...")
 
     print("You want to merge these two buckets:")
@@ -120,7 +151,7 @@ def main():
     )
     if input("Does that look right? (y/n): ") != "y":
         print("Aborting")
-        exit(1)
+        sys.exit(1)
 
     # Before copying: an event that grows after it was copied would count as
     # overlap in the next run.
@@ -137,10 +168,7 @@ def main():
             print("Exiting")
             return
 
-    # A running watcher keeps extending the newest event, so that one may differ.
-    dest_events.sort(key=lambda event: event.timestamp)
-    after = aw.get_events(dest_id)
-    if without(dest_events[:-1] + to_copy, after):
+    if not is_preserved(dest_events, to_copy, aw.get_events(dest_id)):
         print(
             "Destination does not contain original events plus copied source "
             "events; source bucket retained"
