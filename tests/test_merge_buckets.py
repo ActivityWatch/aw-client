@@ -93,16 +93,22 @@ class StorageClient:
         self.ds.delete_bucket(bid)
 
 
-def _run_main(client: StorageClient, answers: Iterator[str]) -> str:
+def _run_main(
+    client: StorageClient, answers: Iterator[str], refused: bool = False
+) -> str:
+    """Run the script. A merge it refused has to end with status 1."""
     out = io.StringIO()
+    ends = pytest.raises(SystemExit) if refused else contextlib.nullcontext()
     with patch("sys.argv", ["merge_buckets.py"]), patch.object(
         merge.aw_client, "ActivityWatchClient", lambda **kwargs: client
     ), patch(
         "builtins.input", side_effect=lambda *args: next(answers)
     ), contextlib.redirect_stdout(
         out
-    ):
+    ), ends as exited:
         merge.main()
+    if refused:
+        assert exited.value.code == 1
     return out.getvalue()
 
 
@@ -143,9 +149,7 @@ def test_overlap_aborts_without_insert_or_delete(storage, tmp_path):
     )
     ds["source"].insert(overlapping)
     client = StorageClient(ds)
-    with pytest.raises(SystemExit) as exited:
-        _run_main(client, iter(["source", "destination"]))
-    assert exited.value.code == 1
+    _run_main(client, iter(["source", "destination"]), refused=True)
     assert client.insert_calls == 0
     assert "source" in ds.buckets()
     assert len(ds["destination"].get()) == 2
@@ -157,7 +161,7 @@ def test_insert_failure_retains_source(storage, tmp_path):
     _seed(ds)
     client = StorageClient(ds)
     client.fail_insert = True
-    output = _run_main(client, iter(["source", "destination", "y"]))
+    output = _run_main(client, iter(["source", "destination", "y"]), refused=True)
     assert (
         "source bucket retained" in output.lower()
         or "insertion failed" in output.lower()
@@ -174,7 +178,7 @@ def test_unverified_insert_retains_source(storage, tmp_path):
     _seed(ds)
     client = StorageClient(ds)
     client.noop_insert = True
-    output = _run_main(client, iter(["source", "destination", "y"]))
+    output = _run_main(client, iter(["source", "destination", "y"]), refused=True)
     assert "source" in ds.buckets()
     assert len(ds["destination"].get()) == 2
     assert "Bucket deleted" not in output
@@ -231,7 +235,9 @@ def test_lost_destination_event_retains_source(tmp_path):
             deleted = ds[bid].delete(oldest.id)
             assert deleted
 
-    output = _run_main(LosesOldest(ds), iter(["source", "destination", "y"]))
+    output = _run_main(
+        LosesOldest(ds), iter(["source", "destination", "y"]), refused=True
+    )
     assert "source bucket retained" in output
     assert "source" in ds.buckets()
 
@@ -260,7 +266,7 @@ def test_source_still_being_written_is_not_deleted(written_before_answer, copied
                 ds["source"].insert(Event(timestamp=later, duration=1, data={"a": 1}))
             yield answer
 
-    output = _run_main(StorageClient(ds), answers())
+    output = _run_main(StorageClient(ds), answers(), refused=True)
     assert "still writing to the source" in output
     assert len(ds["source"].get()) == 3
     assert len(ds["destination"].get()) == 2 + copied
@@ -274,7 +280,9 @@ def test_source_with_a_recent_event_is_not_deleted(ended_ago, deleted):
     start = datetime.now(timezone.utc) - timedelta(seconds=ended_ago + 60)
     ds["source"].insert(Event(timestamp=start, duration=60, data={"title": "live"}))
     client = StorageClient(ds)
-    output = _run_main(client, iter(["source", "destination", "y", "y"]))
+    output = _run_main(
+        client, iter(["source", "destination", "y", "y"]), refused=not deleted
+    )
     assert ("source" not in ds.buckets()) == deleted
     assert ("still writing to the source" in output) != deleted
     assert client.insert_calls == int(deleted)
@@ -306,7 +314,9 @@ def test_damaged_newest_destination_event_retains_source(change, copied_before):
                 ds[bid].replace_last(newest)
             super().insert_events(bid, events)
 
-    output = _run_main(DamagesNewest(ds), iter(["source", "destination", "y"]))
+    output = _run_main(
+        DamagesNewest(ds), iter(["source", "destination", "y"]), refused=True
+    )
     assert "source bucket retained" in output
     assert "source" in ds.buckets()
 

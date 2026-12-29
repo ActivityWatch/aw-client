@@ -156,7 +156,7 @@ def main():
     # Before copying: an event that grows after it was copied would count as
     # overlap in the next run.
     if still_written_to(aw, src_id, src_events):
-        return
+        sys.exit(1)
 
     if to_copy:
         print("Inserting source events into destination bucket...")
@@ -166,7 +166,7 @@ def main():
         except Exception as exc:
             print(f"Insertion failed ({exc}); source bucket retained")
             print("Exiting")
-            return
+            sys.exit(1)
 
     if not is_preserved(dest_events, to_copy, aw.get_events(dest_id)):
         print(
@@ -174,12 +174,12 @@ def main():
             "events; source bucket retained"
         )
         print("Exiting")
-        return
+        sys.exit(1)
 
     print("Operation complete")
     if input("Do you want to delete the source bucket? (y/n): ") == "y":
         if still_written_to(aw, src_id, src_events):
-            return
+            sys.exit(1)
         aw.delete_bucket(src_id, force=True)
         print("Bucket deleted")
 
