@@ -108,7 +108,7 @@ def _run_main(
     ), ends as exited:
         merge.main()
     if refused:
-        assert exited.value.code == 1
+        assert exited is not None and exited.value.code == 1
     return out.getvalue()
 
 
