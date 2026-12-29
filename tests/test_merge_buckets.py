@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
@@ -94,7 +95,7 @@ class StorageClient:
 
 def _run_main(client: StorageClient, answers: Iterator[str]) -> str:
     out = io.StringIO()
-    with patch.object(
+    with patch("sys.argv", ["merge_buckets.py"]), patch.object(
         merge.aw_client, "ActivityWatchClient", lambda **kwargs: client
     ), patch(
         "builtins.input", side_effect=lambda *args: next(answers)
@@ -178,6 +179,103 @@ def test_unverified_insert_retains_source(storage, tmp_path):
     assert len(ds["destination"].get()) == 2
     assert "Bucket deleted" not in output
     assert "Operation complete" not in output
+
+
+class RunningWatcherClient(StorageClient):
+    """A watcher extends the newest destination event while the script runs."""
+
+    def insert_events(self, bid: str, events: list[Event]):
+        newest = self.ds[bid].get(limit=1)[0]
+        newest.duration += timedelta(seconds=5)
+        self.ds[bid].replace_last(newest)
+        super().insert_events(bid, events)
+
+
+@pytest.mark.parametrize("storage", STORAGES)
+def test_merges_into_the_bucket_a_watcher_is_writing_to(storage, tmp_path):
+    ds = Datastore(storage, testing=True, **_storage_kwargs(storage, tmp_path))
+    _seed(ds)
+    client = RunningWatcherClient(ds)
+    output = _run_main(client, iter(["source", "destination", "y", "y"]))
+    assert "Operation complete" in output
+    assert "source" not in ds.buckets()
+    assert len(ds["destination"].get()) == 4
+
+
+@pytest.mark.parametrize("already_copied", [1, 2])
+@pytest.mark.parametrize("storage", STORAGES)
+def test_run_again_copies_only_what_is_missing(storage, already_copied, tmp_path):
+    ds = Datastore(storage, testing=True, **_storage_kwargs(storage, tmp_path))
+    _seed(ds)
+    copies = merge.copy_events_without_ids(ds["source"].get())
+    ds["destination"].insert(copies[:already_copied])
+    client = StorageClient(ds)
+    output = _run_main(client, iter(["source", "destination", "y", "y"]))
+    titles = sorted(event.data["title"] for event in ds["destination"].get())
+    assert titles == ["destination-0", "destination-1", "source-0", "source-1"]
+    assert "Operation complete" in output
+    assert "source" not in ds.buckets()
+
+
+def test_lost_destination_event_retains_source(tmp_path):
+    ds = Datastore(MemoryStorage, testing=True)
+    _seed(ds)
+
+    class LosesOldest(StorageClient):
+        def insert_events(self, bid: str, events: list[Event]):
+            super().insert_events(bid, events)
+            oldest = min(
+                (e for e in ds[bid].get() if e.data["title"] == "destination-0"),
+                key=lambda e: e.timestamp,
+            )
+            assert ds[bid].delete(oldest.id)
+
+    output = _run_main(LosesOldest(ds), iter(["source", "destination", "y"]))
+    assert "source bucket retained" in output
+    assert "source" in ds.buckets()
+
+
+def test_run_again_when_source_events_overlap_each_other():
+    """AFK buckets can hold two events with the same start (aw-watcher-afk#61)."""
+    ds = Datastore(MemoryStorage, testing=True)
+    _seed(ds)
+    longer = Event(timestamp=T0, duration=40, data={"title": "source-0"})
+    ds["source"].insert(longer)
+    ds["destination"].insert(merge.copy_events_without_ids([longer]))
+    output = _run_main(StorageClient(ds), iter(["source", "destination", "y", "y"]))
+    assert "Operation complete" in output
+    assert len(ds["destination"].get()) == 5
+
+
+def test_source_still_being_written_is_not_deleted():
+    ds = Datastore(MemoryStorage, testing=True)
+    _seed(ds)
+
+    def answers():
+        yield from ["source", "destination", "y"]
+        now = Event(timestamp=T0 + timedelta(hours=2), duration=1, data={"title": "x"})
+        ds["source"].insert(now)
+        yield "y"
+
+    output = _run_main(StorageClient(ds), answers())
+    assert "still writing to it" in output
+    assert len(ds["source"].get()) == 3
+
+
+def test_without_counts_equal_events():
+    event = Event(timestamp=T0, duration=1, data={"title": "twice"})
+    assert merge.without([event, event], [event]) == [event]
+    assert merge.without([event], [event, event]) == []
+
+
+def test_without_is_fast_enough_for_years_of_events():
+    events = [
+        Event(timestamp=T0 + timedelta(seconds=i), duration=1, data={"title": "t"})
+        for i in range(50_000)
+    ]
+    started = time.monotonic()
+    assert merge.without(events, events[::-1]) == []
+    assert time.monotonic() - started < 20  # comparing in pairs takes minutes
 
 
 def test_copy_events_without_ids_does_not_mutate_callers():

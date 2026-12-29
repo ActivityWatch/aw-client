@@ -1,3 +1,6 @@
+import argparse
+import json
+from collections import Counter
 from datetime import timedelta
 from typing import List, Sequence
 
@@ -25,17 +28,21 @@ def copy_events_without_ids(events: Sequence[Event]) -> List[Event]:
     return copies
 
 
-def destination_contains(actual: Sequence[Event], expected: Sequence[Event]) -> bool:
-    """True when every expected event's content appears in actual (IDs ignored)."""
-    remaining = list(actual)
-    for want in expected:
-        for index, have in enumerate(remaining):
-            if have == want:
-                remaining.pop(index)
-                break
+def without(events: Sequence[Event], others: Sequence[Event]) -> List[Event]:
+    """The events that have no counterpart in others (IDs ignored)."""
+
+    def key(event: Event):
+        data = json.dumps(event.data, sort_keys=True)
+        return event.timestamp, event.duration, data
+
+    counterparts = Counter(map(key, others))
+    rest = []
+    for event in events:
+        if counterparts[key(event)]:
+            counterparts[key(event)] -= 1
         else:
-            return False
-    return True
+            rest.append(event)
+    return rest
 
 
 def main():
@@ -45,10 +52,18 @@ def main():
 
     Useful to fix duplicate buckets caused by a changing hostname, as in this issue:
       https://github.com/ActivityWatch/activitywatch/issues/454
-    """
 
-    # You need to set testing=False if you're going to run this on your normal instance
-    aw = aw_client.ActivityWatchClient(testing=True)
+    ActivityWatch has to be running. If an earlier run stopped halfway, run it
+    again: events that are in the destination already are not copied twice.
+    """
+    parser = argparse.ArgumentParser(
+        description="Move all events from one bucket into another"
+    )
+    parser.add_argument(
+        "--testing", action="store_true", help="use the testing server (port 5666)"
+    )
+    args = parser.parse_args()
+    aw = aw_client.ActivityWatchClient(testing=args.testing)
 
     buckets = aw.get_buckets()
     print("Available bucket IDs:")
@@ -57,16 +72,26 @@ def main():
         print(id)
     print()
 
-    src_id = input("Source bucket ID: ")
-    dest_id = input("Destination bucket ID: ")
+    src_id = input("Source bucket ID (the old name): ")
+    dest_id = input("Destination bucket ID (the name in use now): ")
+    if src_id == dest_id:
+        print("That is the same bucket twice, exiting.")
+        exit(1)
 
     src_events = aw.get_events(src_id)
     print(f"✓ src events: {len(src_events)}")
     dest_events = aw.get_events(dest_id)
     print(f"✓ dest events: {len(dest_events)}")
 
+    to_copy = without(src_events, dest_events)
+    if len(to_copy) < len(src_events):
+        print(
+            f"{len(src_events) - len(to_copy)} source events are in the "
+            "destination already, they will not be copied again"
+        )
+
     print("Checking overlap...")
-    overlaps = list(_intersecting_eventpairs(src_events, dest_events))
+    overlaps = list(_intersecting_eventpairs(to_copy, without(dest_events, src_events)))
     if overlaps:
         total_duration_src = sum((e.duration for e in src_events), timedelta())
         total_overlap = sum((tp.duration for _, _, tp in overlaps), timedelta())
@@ -86,19 +111,20 @@ def main():
         print("Aborting")
         exit(1)
 
-    original_dest = list(dest_events)
-    copies = copy_events_without_ids(src_events)
-    print("Inserting source events into destination bucket...")
-    try:
-        # Python bulk insert returns None on success; that is not a failure.
-        aw.insert_events(dest_id, copies)
-    except Exception as exc:
-        print(f"Insertion failed ({exc}); source bucket retained")
-        print("Exiting")
-        return
+    if to_copy:
+        print("Inserting source events into destination bucket...")
+        try:
+            # Python bulk insert returns None on success; that is not a failure.
+            aw.insert_events(dest_id, copy_events_without_ids(to_copy))
+        except Exception as exc:
+            print(f"Insertion failed ({exc}); source bucket retained")
+            print("Exiting")
+            return
 
+    # A running watcher keeps extending the newest event, so that one may differ.
+    dest_events.sort(key=lambda event: event.timestamp)
     after = aw.get_events(dest_id)
-    if not destination_contains(after, list(original_dest) + list(src_events)):
+    if without(dest_events[:-1] + to_copy, after):
         print(
             "Destination does not contain original events plus copied source "
             "events; source bucket retained"
@@ -108,6 +134,13 @@ def main():
 
     print("Operation complete")
     if input("Do you want to delete the source bucket? (y/n): ") == "y":
+        if without(aw.get_events(src_id), src_events):
+            print(
+                "The source bucket has changed, a watcher is still writing to it; "
+                "source bucket retained"
+            )
+            print("Exiting")
+            return
         aw.delete_bucket(src_id, force=True)
         print("Bucket deleted")
 
