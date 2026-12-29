@@ -45,6 +45,17 @@ def without(events: Sequence[Event], others: Sequence[Event]) -> List[Event]:
     return rest
 
 
+def still_written_to(aw, bucket_id: str, events: Sequence[Event]) -> bool:
+    """Whether the bucket has changed since its events were read."""
+    if not without(aw.get_events(bucket_id), events):
+        return False
+    print("A watcher is still writing to the source bucket; source bucket retained.")
+    print("If that is the old name, restart ActivityWatch and run this again.")
+    print("If it is the name in use now, make it the destination.")
+    print("Exiting")
+    return True
+
+
 def main():
     """
     Inserts all events from one bucket into another bucket, after checking for
@@ -111,6 +122,11 @@ def main():
         print("Aborting")
         exit(1)
 
+    # Before copying: an event that grows after it was copied would count as
+    # overlap in the next run.
+    if still_written_to(aw, src_id, src_events):
+        return
+
     if to_copy:
         print("Inserting source events into destination bucket...")
         try:
@@ -134,12 +150,7 @@ def main():
 
     print("Operation complete")
     if input("Do you want to delete the source bucket? (y/n): ") == "y":
-        if without(aw.get_events(src_id), src_events):
-            print(
-                "The source bucket has changed, a watcher is still writing to it; "
-                "source bucket retained"
-            )
-            print("Exiting")
+        if still_written_to(aw, src_id, src_events):
             return
         aw.delete_bucket(src_id, force=True)
         print("Bucket deleted")

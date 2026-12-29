@@ -247,19 +247,22 @@ def test_run_again_when_source_events_overlap_each_other():
     assert len(ds["destination"].get()) == 5
 
 
-def test_source_still_being_written_is_not_deleted():
+@pytest.mark.parametrize("written_before_answer, copied", [(3, 0), (4, 2)])
+def test_source_still_being_written_is_not_deleted(written_before_answer, copied):
     ds = Datastore(MemoryStorage, testing=True)
     _seed(ds)
 
     def answers():
-        yield from ["source", "destination", "y"]
-        now = Event(timestamp=T0 + timedelta(hours=2), duration=1, data={"title": "x"})
-        ds["source"].insert(now)
-        yield "y"
+        for number, answer in enumerate(["source", "destination", "y", "y"], 1):
+            if number == written_before_answer:
+                later = T0 + timedelta(hours=2)
+                ds["source"].insert(Event(timestamp=later, duration=1, data={"a": 1}))
+            yield answer
 
     output = _run_main(StorageClient(ds), answers())
-    assert "still writing to it" in output
+    assert "still writing to the source" in output
     assert len(ds["source"].get()) == 3
+    assert len(ds["destination"].get()) == 2 + copied
 
 
 def test_without_counts_equal_events():
