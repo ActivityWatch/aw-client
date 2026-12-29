@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from time import monotonic, sleep
 from typing import (
+    cast,
     Any,
     Callable,
     Deque,  # noqa: F401 - used by the legacy type comment below
@@ -980,6 +981,10 @@ class RequestQueue(threading.Thread):
     # Statuses a reverse proxy sends while the server behind it is not up.
     BACKEND_AWAY_STATUS_CODES = {502, 503, 504}
 
+    # How often sent requests are wiped from the queue's files, at most.
+    WIPE_INTERVAL = 60.0
+    WIPE_MAX_WAITING = 100
+
     def __init__(
         self,
         client: ActivityWatchClient,
@@ -1071,6 +1076,8 @@ class RequestQueue(threading.Thread):
         )
         self._current = None  # type: Optional[QueuedRequest]
         self._queue_write_failing = False
+        self._wipe_needed = False
+        self._last_wipe = float("-inf")
 
     def _get_next(self) -> Optional[QueuedRequest]:
         # self._current will always hold the next not-yet-sent event,
@@ -1106,8 +1113,36 @@ class RequestQueue(threading.Thread):
             else:
                 if failing:
                     logger.info("Marking queued request done succeeded again")
+                self._wipe_needed = True
                 self._current = None
                 return
+
+    def _wipe_sent(self) -> None:
+        """
+        Remove what has been sent from the queue's files.
+
+        SQLite only marks deleted rows as free, and the write-ahead log keeps a
+        copy. Window titles stayed readable there after the user had deleted
+        them on the server. Requests that still wait are kept. With many of
+        them, after a long time offline, rewriting the file is not worth it yet.
+        """
+        if self._persistqueue.qsize() > self.WIPE_MAX_WAITING:
+            return
+        self._last_wipe = monotonic()
+        queue = self._persistqueue
+        conn = cast(sqlite3.Connection, queue._putter)
+        try:
+            with queue.tran_lock:
+                conn.execute("VACUUM")
+                busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                self._wipe_needed = bool(busy)
+        except sqlite3.Error as e:
+            logger.debug(f"Could not wipe sent requests, will retry: {e}")
+            self._wipe_needed = True
+
+    def _wipe_if_due(self) -> None:
+        if self._wipe_needed and monotonic() - self._last_wipe >= self.WIPE_INTERVAL:
+            self._wipe_sent()
 
     def _create_buckets(self) -> None:
         for bucket in self._registered_buckets:
@@ -1164,6 +1199,7 @@ class RequestQueue(threading.Thread):
     def _dispatch_request(self) -> None:
         request = self._get_next()
         if not request:
+            self._wipe_if_due()
             self.wait(0.2)  # seconds to wait before re-polling the empty queue
             return
 
@@ -1232,6 +1268,9 @@ class RequestQueue(threading.Thread):
         self._task_done()
 
     def run(self) -> None:
+        # Before connecting: the server may be away for long.
+        self._wipe_sent()
+
         # A Thread can only start once; never erase a stop requested during bootstrap.
         while not self.should_stop():
             # Connect
@@ -1239,12 +1278,16 @@ class RequestQueue(threading.Thread):
                 logger.warning(
                     f"Not connected to server, {self._persistqueue.qsize()} requests in queue"
                 )
+                # What was sent before the server went away
+                self._wipe_if_due()
                 if self.wait(self._attempt_reconnect_interval):
                     break
 
             # Dispatch requests until connection is lost or thread should stop
             while self.connected and not self.should_stop():
                 self._dispatch_request()
+
+        self._wipe_sent()
 
     def stop(self) -> None:
         self._stop_event.set()
