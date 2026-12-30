@@ -28,6 +28,10 @@ def test_load_local_server_api_key_matches_port(tmp_path, monkeypatch):
         lambda appname: str(tmp_path / appname),
     )
     monkeypatch.setattr(
+        "aw_client.config._rust_config_dir",
+        lambda appname: str(tmp_path / appname / "aw-server-rust"),
+    )
+    monkeypatch.setattr(
         "aw_client.config._user_data_dir",
         lambda appname: str(tmp_path / "data" / appname),
     )

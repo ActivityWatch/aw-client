@@ -72,6 +72,18 @@ def _user_config_dir(appname: str) -> str:
     return platformdirs.user_config_dir(appname)
 
 
+def _rust_config_dir(appname: str) -> str:
+    """Where aw-server-rust keeps its config, which on Windows is another place.
+
+    There, platformdirs adds a folder for the author, by default the appname
+    again: ``%LOCALAPPDATA%\\activitywatch\\activitywatch``. aw-server-rust uses
+    ``%LOCALAPPDATA%\\activitywatch``. On Linux and macOS the two are the same.
+    """
+    return os.path.join(
+        platformdirs.user_config_dir(appname, appauthor=False), "aw-server-rust"
+    )
+
+
 def _user_cache_dir(appname: str) -> str:
     return platformdirs.user_cache_dir(appname)
 
@@ -143,17 +155,11 @@ def rust_server_config_candidates(profile: str) -> List[Tuple[str, int]]:
     shared root — the regression Erik named on #1399.
     """
     testing_new = (
-        os.path.join(
-            _user_config_dir(_TESTING_APPNAME), "aw-server-rust", "config.toml"
-        ),
+        os.path.join(_rust_config_dir(_TESTING_APPNAME), "config.toml"),
         5666,
     )
     testing_legacy = (
-        os.path.join(
-            _user_config_dir(_DEFAULT_APPNAME),
-            "aw-server-rust",
-            "config-testing.toml",
-        ),
+        os.path.join(_rust_config_dir(_DEFAULT_APPNAME), "config-testing.toml"),
         5666,
     )
     if profile == TESTING_PROFILE:
@@ -161,22 +167,11 @@ def rust_server_config_candidates(profile: str) -> List[Tuple[str, int]]:
             return [testing_legacy, testing_new]
         return [testing_new, testing_legacy]
     if profile == DEFAULT_PROFILE or not profile:
-        return [
-            (
-                os.path.join(
-                    _user_config_dir(_DEFAULT_APPNAME),
-                    "aw-server-rust",
-                    "config.toml",
-                ),
-                5600,
-            )
-        ]
+        return [(os.path.join(_rust_config_dir(_DEFAULT_APPNAME), "config.toml"), 5600)]
     return [
         (
             os.path.join(
-                _user_config_dir(f"{_DEFAULT_APPNAME}-{profile}"),
-                "aw-server-rust",
-                "config.toml",
+                _rust_config_dir(f"{_DEFAULT_APPNAME}-{profile}"), "config.toml"
             ),
             5600,
         )

@@ -136,6 +136,10 @@ def fake_platform_dirs(tmp_path, monkeypatch):
         lambda appname: _join(config, appname),
     )
     monkeypatch.setattr(
+        "aw_client.config._rust_config_dir",
+        lambda appname: _join(config / appname, "aw-server-rust"),
+    )
+    monkeypatch.setattr(
         "aw_client.config._user_cache_dir",
         lambda appname: _join(cache, appname),
     )
@@ -183,6 +187,35 @@ def test_load_local_server_api_key_named_profile(fake_platform_dirs):
         "default-secret"
     )
     assert load_local_server_api_key("127.0.0.1", 5600, profile="research") is None
+
+
+@pytest.mark.parametrize(
+    "profile, appname, filename, port",
+    [
+        ("default", "activitywatch", "config.toml", 5600),
+        ("research", "activitywatch-research", "config.toml", 5600),
+        ("testing", "activitywatch-testing", "config.toml", 5666),
+        ("testing", "activitywatch", "config-testing.toml", 5666),
+    ],
+)
+def test_key_is_read_where_the_rust_server_keeps_it_on_windows(
+    tmp_path, monkeypatch, profile, appname, filename, port
+):
+    """platformdirs adds a folder for the author on Windows, aw-server-rust doesn't."""
+
+    def windows_dir(appname, appauthor=None, **kwargs):
+        author = [] if appauthor is False else [appauthor or appname]
+        return str(tmp_path.joinpath(*author, appname))
+
+    for name in ("user_config_dir", "user_data_dir", "user_cache_dir"):
+        monkeypatch.setattr(f"aw_client.config.platformdirs.{name}", windows_dir)
+    _write_rust_config(tmp_path, appname, filename, '[auth]\napi_key = "secret"\n')
+    # The server doesn't read this one, so its key would be refused.
+    _write_rust_config(
+        tmp_path / appname, appname, filename, '[auth]\napi_key = "unused"\n'
+    )
+
+    assert load_local_server_api_key("127.0.0.1", port, profile=profile) == "secret"
 
 
 class TestTestingRootApiKeyLookup:
