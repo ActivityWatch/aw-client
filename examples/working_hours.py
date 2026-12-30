@@ -1,6 +1,8 @@
 """
 Script that computes how many hours was spent in a regex-specified "work" category for each day in a given month.
 
+A video or call in a browser tab that plays sound counts as active time, like on the Activity page.
+
 Also saves the matching work-events to a JSON file (for auditing purposes).
 """
 
@@ -63,6 +65,14 @@ def generous_approx(events: List[dict], max_break: float) -> timedelta:
     )
 
 
+def browser_buckets(aw: aw_client.ActivityWatchClient, hostname: str) -> List[str]:
+    buckets = [b for b in aw.get_buckets().values() if b["type"] == "web.tab.current"]
+    own = [b["id"] for b in buckets if b.get("hostname") == hostname]
+    # Older versions of the browser extension didn't know the computer's name.
+    # Same rule as the Activity page: only when no bucket has this computer's.
+    return own or [b["id"] for b in buckets if b.get("hostname") == "unknown"]
+
+
 def query(regex: str, timeperiods, hostname: str):
     print("Querying events...")
     print(f"  Day offset: {day_offset}")
@@ -87,6 +97,7 @@ def query(regex: str, timeperiods, hostname: str):
             bid_afk=f"aw-watcher-afk_{hostname}",
             classes=categories,
             filter_classes=[["Work"]],
+            bid_browsers=browser_buckets(aw, hostname),
         )
     )
     query = f"""
