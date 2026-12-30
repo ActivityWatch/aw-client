@@ -16,6 +16,18 @@ from aw_client import client as client_module
 from aw_client.config import default_config
 
 
+@pytest.fixture(autouse=True)
+def _shipped_config(request, monkeypatch):
+    """Use the shipped defaults, not the developer's own aw-client.toml.
+
+    test_full talks to a real server, so it keeps the configured address.
+    """
+    if request.node.name != "test_full":
+        monkeypatch.setattr(
+            client_module, "load_config", lambda: tomlkit.parse(default_config)
+        )
+
+
 def create_unique_event():
     return Event(
         timestamp=datetime.now(timezone.utc),
