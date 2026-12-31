@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
@@ -92,16 +93,22 @@ class StorageClient:
         self.ds.delete_bucket(bid)
 
 
-def _run_main(client: StorageClient, answers: Iterator[str]) -> str:
+def _run_main(
+    client: StorageClient, answers: Iterator[str], refused: bool = False
+) -> str:
+    """Run the script. A merge it refused has to end with status 1."""
     out = io.StringIO()
-    with patch.object(
+    ends = pytest.raises(SystemExit) if refused else contextlib.nullcontext()
+    with patch("sys.argv", ["merge_buckets.py"]), patch.object(
         merge.aw_client, "ActivityWatchClient", lambda **kwargs: client
     ), patch(
         "builtins.input", side_effect=lambda *args: next(answers)
     ), contextlib.redirect_stdout(
         out
-    ):
+    ), ends as exited:
         merge.main()
+    if refused:
+        assert exited is not None and exited.value.code == 1
     return out.getvalue()
 
 
@@ -142,9 +149,7 @@ def test_overlap_aborts_without_insert_or_delete(storage, tmp_path):
     )
     ds["source"].insert(overlapping)
     client = StorageClient(ds)
-    with pytest.raises(SystemExit) as exited:
-        _run_main(client, iter(["source", "destination"]))
-    assert exited.value.code == 1
+    _run_main(client, iter(["source", "destination"]), refused=True)
     assert client.insert_calls == 0
     assert "source" in ds.buckets()
     assert len(ds["destination"].get()) == 2
@@ -156,7 +161,7 @@ def test_insert_failure_retains_source(storage, tmp_path):
     _seed(ds)
     client = StorageClient(ds)
     client.fail_insert = True
-    output = _run_main(client, iter(["source", "destination", "y"]))
+    output = _run_main(client, iter(["source", "destination", "y"]), refused=True)
     assert (
         "source bucket retained" in output.lower()
         or "insertion failed" in output.lower()
@@ -173,11 +178,177 @@ def test_unverified_insert_retains_source(storage, tmp_path):
     _seed(ds)
     client = StorageClient(ds)
     client.noop_insert = True
-    output = _run_main(client, iter(["source", "destination", "y"]))
+    output = _run_main(client, iter(["source", "destination", "y"]), refused=True)
     assert "source" in ds.buckets()
     assert len(ds["destination"].get()) == 2
     assert "Bucket deleted" not in output
     assert "Operation complete" not in output
+
+
+class RunningWatcherClient(StorageClient):
+    """A watcher extends the newest destination event while the script runs."""
+
+    def insert_events(self, bid: str, events: list[Event]):
+        newest = self.ds[bid].get(limit=1)[0]
+        newest.duration += timedelta(seconds=5)
+        self.ds[bid].replace_last(newest)
+        super().insert_events(bid, events)
+
+
+@pytest.mark.parametrize("storage", STORAGES)
+def test_merges_into_the_bucket_a_watcher_is_writing_to(storage, tmp_path):
+    ds = Datastore(storage, testing=True, **_storage_kwargs(storage, tmp_path))
+    _seed(ds)
+    client = RunningWatcherClient(ds)
+    output = _run_main(client, iter(["source", "destination", "y", "y"]))
+    assert "Operation complete" in output
+    assert "source" not in ds.buckets()
+    assert len(ds["destination"].get()) == 4
+
+
+@pytest.mark.parametrize("already_copied", [1, 2])
+@pytest.mark.parametrize("storage", STORAGES)
+def test_run_again_copies_only_what_is_missing(storage, already_copied, tmp_path):
+    ds = Datastore(storage, testing=True, **_storage_kwargs(storage, tmp_path))
+    _seed(ds)
+    copies = merge.copy_events_without_ids(ds["source"].get())
+    ds["destination"].insert(copies[:already_copied])
+    client = StorageClient(ds)
+    output = _run_main(client, iter(["source", "destination", "y", "y"]))
+    titles = sorted(event.data["title"] for event in ds["destination"].get())
+    assert titles == ["destination-0", "destination-1", "source-0", "source-1"]
+    assert "Operation complete" in output
+    assert "source" not in ds.buckets()
+
+
+def test_lost_destination_event_retains_source(tmp_path):
+    ds = Datastore(MemoryStorage, testing=True)
+    _seed(ds)
+
+    class LosesOldest(StorageClient):
+        def insert_events(self, bid: str, events: list[Event]):
+            super().insert_events(bid, events)
+            oldest = min(
+                (e for e in ds[bid].get() if e.data["title"] == "destination-0"),
+                key=lambda e: e.timestamp,
+            )
+            deleted = ds[bid].delete(oldest.id)
+            assert deleted
+
+    output = _run_main(
+        LosesOldest(ds), iter(["source", "destination", "y"]), refused=True
+    )
+    assert "source bucket retained" in output
+    assert "source" in ds.buckets()
+
+
+def test_run_again_when_source_events_overlap_each_other():
+    """AFK buckets can hold two events with the same start (aw-watcher-afk#61)."""
+    ds = Datastore(MemoryStorage, testing=True)
+    _seed(ds)
+    longer = Event(timestamp=T0, duration=40, data={"title": "source-0"})
+    ds["source"].insert(longer)
+    ds["destination"].insert(merge.copy_events_without_ids([longer]))
+    output = _run_main(StorageClient(ds), iter(["source", "destination", "y", "y"]))
+    assert "Operation complete" in output
+    assert len(ds["destination"].get()) == 5
+
+
+@pytest.mark.parametrize("written_before_answer, copied", [(3, 0), (4, 2)])
+def test_source_still_being_written_is_not_deleted(written_before_answer, copied):
+    ds = Datastore(MemoryStorage, testing=True)
+    _seed(ds)
+
+    def answers():
+        for number, answer in enumerate(["source", "destination", "y", "y"], 1):
+            if number == written_before_answer:
+                later = T0 + timedelta(hours=2)
+                ds["source"].insert(Event(timestamp=later, duration=1, data={"a": 1}))
+            yield answer
+
+    output = _run_main(StorageClient(ds), answers(), refused=True)
+    assert "still writing to the source" in output
+    assert len(ds["source"].get()) == 3
+    assert len(ds["destination"].get()) == 2 + copied
+
+
+@pytest.mark.parametrize("ended_ago, deleted", [(5, False), (110, False), (130, True)])
+def test_source_with_a_recent_event_is_not_deleted(ended_ago, deleted):
+    """A watcher holds its latest heartbeats back, so no read shows them yet."""
+    ds = Datastore(MemoryStorage, testing=True)
+    _seed(ds)
+    start = datetime.now(timezone.utc) - timedelta(seconds=ended_ago + 60)
+    ds["source"].insert(Event(timestamp=start, duration=60, data={"title": "live"}))
+    client = StorageClient(ds)
+    output = _run_main(
+        client, iter(["source", "destination", "y", "y"]), refused=not deleted
+    )
+    assert ("source" not in ds.buckets()) == deleted
+    assert ("still writing to the source" in output) != deleted
+    assert client.insert_calls == int(deleted)
+
+
+@pytest.mark.parametrize("change", ["removed", "shortened", "other data"])
+@pytest.mark.parametrize("copied_before", [False, True])
+def test_damaged_newest_destination_event_retains_source(change, copied_before):
+    ds = Datastore(MemoryStorage, testing=True)
+    _seed(ds)
+    if copied_before:
+        # The newest event is in both buckets, as after an earlier run.
+        both = Event(
+            timestamp=T0 + timedelta(hours=2), duration=30, data={"title": "x"}
+        )
+        for bucket in ("source", "destination"):
+            ds[bucket].insert(merge.copy_events_without_ids([both]))
+
+    class DamagesNewest(StorageClient):
+        def insert_events(self, bid: str, events: list[Event]):
+            newest = ds[bid].get(limit=1)[0]
+            if change == "removed":
+                ds[bid].delete(newest.id)
+            elif change == "shortened":
+                newest.duration = timedelta(seconds=1)
+                ds[bid].replace_last(newest)
+            else:
+                newest.data = {"title": "changed"}
+                ds[bid].replace_last(newest)
+            super().insert_events(bid, events)
+
+    output = _run_main(
+        DamagesNewest(ds), iter(["source", "destination", "y"]), refused=True
+    )
+    assert "source bucket retained" in output
+    assert "source" in ds.buckets()
+
+
+@pytest.mark.parametrize("grown", [0, 1])
+@pytest.mark.parametrize("lost", [False, True])
+def test_two_newest_destination_events_with_the_same_start(grown, lost):
+    """Either can be the one a watcher extends, but none may disappear."""
+    start = T0 + timedelta(hours=2)
+    before = [Event(timestamp=start, duration=d, data={"a": 1}) for d in (10, 40)]
+    after = merge.copy_events_without_ids(before)
+    after[grown].duration += timedelta(seconds=5)
+    if lost:
+        del after[1 - grown]
+    assert merge.is_preserved(before, [], after) != lost
+    assert merge.is_preserved(before[::-1], [], after) != lost
+
+
+def test_without_counts_equal_events():
+    event = Event(timestamp=T0, duration=1, data={"title": "twice"})
+    assert merge.without([event, event], [event]) == [event]
+    assert merge.without([event], [event, event]) == []
+
+
+def test_without_is_fast_enough_for_years_of_events():
+    events = [
+        Event(timestamp=T0 + timedelta(seconds=i), duration=1, data={"title": "t"})
+        for i in range(50_000)
+    ]
+    started = time.monotonic()
+    assert merge.without(events, events[::-1]) == []
+    assert time.monotonic() - started < 20  # comparing in pairs takes minutes
 
 
 def test_copy_events_without_ids_does_not_mutate_callers():
