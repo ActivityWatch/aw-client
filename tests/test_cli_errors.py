@@ -40,7 +40,7 @@ def server():
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             status, body = answer["status"], answer["body"]
             if self.path.endswith("/api/0/buckets/") and status == 400:
-                status, body = 200, json.dumps(BUCKETS)
+                status, body = answer.get("buckets", (200, json.dumps(BUCKETS)))
             self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -110,6 +110,12 @@ def test_unknown_computer_lists_the_known_ones(server, command):
 @pytest.mark.parametrize("command", ["report", "canonical"])
 def test_known_computer_keeps_the_servers_reason(server, command):
     assert "No such function: nope" in run(server[0], command, "laptop").output
+
+
+def test_failed_lookup_keeps_the_servers_reason(server):
+    port, answer = server
+    answer["buckets"] = (500, "")
+    assert "No such function: nope (HTTP 400)" in run(port, "report", "lptop").output
 
 
 @pytest.mark.parametrize("zone", ["Nowhere/X", "Europe", "../x"])

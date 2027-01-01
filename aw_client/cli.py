@@ -120,7 +120,11 @@ def _query_host(
         return client.query(query, *args, **kwargs)
     except requests.HTTPError as e:
         if e.response is not None and e.response.status_code == 400:
-            _check_host(client.get_buckets(), hostname)
+            try:
+                buckets = client.get_buckets()
+            except requests.RequestException:
+                raise e from None  # the refusal says more than this failure
+            _check_host(buckets, hostname)
         raise
 
 
