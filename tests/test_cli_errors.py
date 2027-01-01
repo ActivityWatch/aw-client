@@ -18,6 +18,8 @@ BUCKETS: Dict[str, dict] = {"aw-watcher-window_laptop": {}, "aw-watcher-afk_lapt
 @pytest.fixture(autouse=True)
 def own_folders(tmp_path, monkeypatch):
     """Each address gets a queue folder: keep them, and the config, off this computer."""
+    # Windows refuses a second lock in one process too; a real command makes only one.
+    monkeypatch.setattr(client_module, "SingleInstance", lambda name: object())
     monkeypatch.setattr(client_module, "get_data_dir", lambda *args: str(tmp_path))
     monkeypatch.setattr(
         client_module, "load_config", lambda: tomlkit.parse(default_config)
