@@ -214,11 +214,17 @@ def _audible_browser_buckets(
     """Browser buckets whose sound counts as activity, as on the Activity page.
 
     Older browser extensions didn't know the computer's name. Their buckets are
-    used only when no bucket has this computer's.
+    used only when this is the one computer on the server and has no other
+    browser bucket; else the sound could come from another computer.
     """
     buckets = client.get_buckets()
+    computers = {
+        bucket.get("hostname")
+        for bucket in buckets.values()
+        if bucket.get("type") == "currentwindow"
+    }
     return find_browser_buckets(buckets, hostname) or find_browser_buckets(
-        buckets, hostname, include_legacy=True
+        buckets, hostname, include_legacy=computers == {hostname}
     )
 
 
@@ -340,6 +346,7 @@ def canonical(
         queries.DesktopQueryParams(
             bid_window=bid_window,
             bid_afk=bid_afk,
+            # Unlike fullDesktopQuery, canonicalEvents doesn't escape IDs itself.
             bid_browsers=[
                 queries.escape_doublequote(bucket)
                 for bucket in _audible_browser_buckets(obj.client, hostname)

@@ -23,13 +23,15 @@ def _to_json(value):
 
 @pytest.mark.parametrize("command", ["report", "canonical"])
 @pytest.mark.parametrize(
-    "browsers, total",
+    "browsers, total, computers",
     [
         # bucket ID -> (hostname, minutes with sound)
-        ({}, "0:10:00"),
-        ({"aw-watcher-web-chrome_desk": ("desk", 30)}, "0:30:00"),
+        ({}, "0:10:00", ["desk"]),
+        ({"aw-watcher-web-chrome_desk": ("desk", 30)}, "0:30:00", ["desk"]),
         # Old extensions don't know the computer's name.
-        ({"aw-watcher-web-chrome": ("unknown", 30)}, "0:30:00"),
+        ({"aw-watcher-web-chrome": ("unknown", 30)}, "0:30:00", ["desk"]),
+        # ... so with a second computer, the sound could be from there.
+        ({"aw-watcher-web-chrome": ("unknown", 30)}, "0:10:00", ["desk", "other"]),
         # ... but are ignored when this computer has a browser bucket.
         (
             {
@@ -37,11 +39,14 @@ def _to_json(value):
                 "aw-watcher-web-firefox": ("unknown", 40),
             },
             "0:20:00",
+            ["desk"],
         ),
-        ({"aw-watcher-web-chrome_other": ("other", 30)}, "0:10:00"),
+        ({"aw-watcher-web-chrome_other": ("other", 30)}, "0:10:00", ["desk"]),
     ],
 )
-def test_sound_in_a_tab_counts_as_active(monkeypatch, command, browsers, total):
+def test_sound_in_a_tab_counts_as_active(
+    monkeypatch, command, browsers, total, computers
+):
     datastore = Datastore(MemoryStorage, testing=True)
 
     def insert(bucket_id, bucket_type, hostname, *events):
@@ -57,6 +62,8 @@ def test_sound_in_a_tab_counts_as_active(monkeypatch, command, browsers, total):
 
     # An hour of video; the keyboard was used for the first ten minutes. Both
     # browsers are in the window bucket, so a wrongly chosen one would count.
+    for other in computers[1:]:
+        insert(f"aw-watcher-window_{other}", "currentwindow", other)
     insert(
         "aw-watcher-window_desk",
         "currentwindow",
