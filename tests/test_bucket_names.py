@@ -6,10 +6,20 @@ from threading import Thread
 from urllib.parse import unquote, urlsplit
 
 import pytest
+import tomlkit
 from aw_core.models import Event
 
 from aw_client import ActivityWatchClient
 from aw_client import client as client_module
+from aw_client.config import default_config
+
+
+class NotingServer(HTTPServer):
+    buckets: list
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.buckets = []
 
 
 @pytest.fixture
@@ -19,7 +29,7 @@ def server():
     class Handler(BaseHTTPRequestHandler):
         def answer(self):
             path = urlsplit(self.path).path
-            self.server.buckets.append(unquote(path.split("/")[4]))
+            self.server.buckets.append(unquote(path.split("/")[4]))  # type: ignore[attr-defined]
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
             body = b"0" if path.endswith(("/count", "/delete")) else b"[]"
             self.send_response(200)
@@ -32,8 +42,7 @@ def server():
         def log_message(self, *args):
             pass
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    server.buckets = []
+    server = NotingServer(("127.0.0.1", 0), Handler)
     Thread(target=server.serve_forever, daemon=True).start()
     yield server
     server.shutdown()
@@ -52,8 +61,17 @@ def server():
         "A/B",
     ],
 )
-def test_requests_reach_the_bucket_of_any_computer(server, monkeypatch, computer):
+def test_requests_reach_the_bucket_of_any_computer(
+    server, monkeypatch, tmp_path, computer
+):
+    # Nothing of the developer's own config or data directory is read or written.
+    config = tomlkit.parse(default_config)
+    monkeypatch.setattr(client_module, "load_config", lambda: config)
     monkeypatch.setattr(client_module, "SingleInstance", lambda name: object())
+    monkeypatch.setattr(client_module, "get_data_dir", lambda *args: str(tmp_path))
+    monkeypatch.setattr(
+        client_module, "load_local_server_api_key", lambda *args, **kwargs: None
+    )
     client = ActivityWatchClient(
         "test-bucket-names", testing=True, host="127.0.0.1", port=server.server_port
     )
