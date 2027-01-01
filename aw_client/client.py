@@ -76,7 +76,7 @@ def _log_request_exception(e: req.RequestException):
         if e.response is not None:
             logger.warning(f"Error message received: {e.response.json()}")
     except ValueError:
-        pass
+        pass  # Not JSON, for example the page of a proxy: no reason to log
 
 
 # Explicit None entries override proxies from the environment (HTTP_PROXY,

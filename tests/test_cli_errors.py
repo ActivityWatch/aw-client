@@ -3,18 +3,37 @@
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Any, Dict
 
 import pytest
+import tomlkit
 from aw_client import cli
+from aw_client import client as client_module
+from aw_client.config import default_config
 from click.testing import CliRunner
 
-BUCKETS = {"aw-watcher-window_laptop": {}, "aw-watcher-afk_laptop": {}}
+BUCKETS: Dict[str, dict] = {"aw-watcher-window_laptop": {}, "aw-watcher-afk_laptop": {}}
+
+
+@pytest.fixture(autouse=True)
+def own_folders(tmp_path, monkeypatch):
+    """Each address gets a queue folder: keep them, and the config, off this computer."""
+    monkeypatch.setattr(client_module, "get_data_dir", lambda *args: str(tmp_path))
+    monkeypatch.setattr(
+        client_module, "load_config", lambda: tomlkit.parse(default_config)
+    )
+    monkeypatch.setattr(
+        client_module, "load_local_server_api_key", lambda *a, **k: None
+    )
 
 
 @pytest.fixture
 def server():
     """A server that lists two buckets and refuses everything else."""
-    answer = {"status": 400, "body": json.dumps({"message": "No such function: nope"})}
+    answer: Dict[str, Any] = {
+        "status": 400,
+        "body": json.dumps({"message": "No such function: nope"}),
+    }
 
     class Handler(BaseHTTPRequestHandler):
         def _answer(self):
