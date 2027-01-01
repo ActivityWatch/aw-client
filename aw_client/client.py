@@ -72,9 +72,10 @@ logger = logging.getLogger(__name__)
 def _log_request_exception(e: req.RequestException):
     logger.warning(str(e))
     try:
-        d = e.response.json() if e.response else None
-        logger.warning(f"Error message received: {d}")
-    except json.JSONDecodeError:
+        # Not "if e.response": an error response counts as false.
+        if e.response is not None:
+            logger.warning(f"Error message received: {e.response.json()}")
+    except ValueError:
         pass
 
 

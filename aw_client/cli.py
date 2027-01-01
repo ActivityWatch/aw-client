@@ -6,10 +6,11 @@ import math
 import textwrap
 
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 import click
+import requests
 from aw_core import Event
 from tabulate import tabulate
 
@@ -44,8 +45,88 @@ def _validate_request_timeout(
     return value
 
 
+def _validate_timezone(
+    ctx: click.Context, param: click.Parameter, value: Optional[str]
+) -> Optional[str]:
+    if value:
+        try:
+            ZoneInfo(value)
+        # Not only ZoneInfoNotFoundError (a KeyError): "../x" is a ValueError, and
+        # "Europe" is a folder of the time zone database, so an OSError.
+        except (KeyError, ValueError, OSError):
+            raise click.BadParameter(
+                f"unknown time zone '{value}', expected a name like 'Europe/Warsaw'"
+            ) from None
+    return value
+
+
+def _check_cache_name(cache: bool, name: Optional[str]) -> None:
+    if cache and not name:
+        raise click.UsageError("--cache needs a name for the query: add --name NAME")
+
+
+def _server_reason(response: requests.Response) -> str:
+    """What the server says went wrong, or only the status if it says nothing."""
+    status = f"HTTP {response.status_code}"
+    try:
+        reason = response.json()["message"]
+    except (ValueError, KeyError, TypeError):
+        return status
+    return f"{reason} ({status})"
+
+
+class _Group(click.Group):
+    """Commands that end with one line, not a traceback, when a request fails."""
+
+    def invoke(self, ctx: click.Context) -> Any:
+        try:
+            return super().invoke(ctx)
+        except requests.RequestException as e:
+            logger.debug("Request failed", exc_info=True)
+            raise click.ClickException(self._explain(ctx, e)) from e
+
+    @staticmethod
+    def _explain(ctx: click.Context, e: requests.RequestException) -> str:
+        address = ctx.obj.client.server_address
+        if e.response is not None:
+            return f"ActivityWatch refused the request: {_server_reason(e.response)}"
+        if isinstance(e, requests.Timeout):
+            return f"ActivityWatch at {address} did not answer in time"
+        if isinstance(e, requests.ConnectionError) and not isinstance(
+            e, (requests.exceptions.SSLError, requests.exceptions.ProxyError)
+        ):
+            return f"Can't reach ActivityWatch at {address}. Is it running?"
+        return f"The request to ActivityWatch at {address} failed: {e}"
+
+
+def _check_host(buckets: Dict[str, dict], hostname: str) -> None:
+    """Say which computers there are, if there is no data from *hostname*."""
+    for watcher in ("aw-watcher-window", "aw-watcher-afk"):
+        if not any(bid.startswith(f"{watcher}_{hostname}") for bid in buckets):
+            known = sorted(
+                bid.split("_", 1)[1] for bid in buckets if bid.startswith(f"{watcher}_")
+            )
+            raise click.ClickException(
+                f"No data from {watcher} for '{hostname}'. "
+                f"Computers with data: {', '.join(known) or 'none'}"
+            )
+
+
+def _query_host(
+    client: aw_client.ActivityWatchClient, hostname: str, query: str, *args, **kwargs
+) -> List[Any]:
+    """Run a query about *hostname*; if it is refused, check the name first."""
+    try:
+        return client.query(query, *args, **kwargs)
+    except requests.HTTPError as e:
+        if e.response is not None and e.response.status_code == 400:
+            _check_host(client.get_buckets(), hostname)
+        raise
+
+
 @click.group(
-    help="CLI utility for aw-client to aid in interacting with the ActivityWatch server"
+    cls=_Group,
+    help="CLI utility for aw-client to aid in interacting with the ActivityWatch server",
 )
 @click.option(
     "--host",
@@ -108,7 +189,15 @@ def main(
 @click.pass_obj
 def heartbeat(obj: _Context, bucket_id: str, data: str, pulsetime: int):
     now = datetime.now(timezone.utc)
-    e = Event(duration=0, data=json.loads(data), timestamp=now)
+    try:
+        parsed = json.loads(data)
+    except ValueError as err:
+        raise click.BadParameter(f"not valid JSON: {err}", param_hint="DATA") from err
+    if not isinstance(parsed, dict):
+        raise click.BadParameter(
+            """must be a JSON object, like '{"title": "x"}'""", param_hint="DATA"
+        )
+    e = Event(duration=0, data=parsed, timestamp=now)
     print(e)
     obj.client.heartbeat(bucket_id, e, pulsetime)
 
@@ -139,7 +228,7 @@ def events(obj: _Context, bucket_id: str):
 
 
 @main.command(help="Run a query in file at `path` on the server")
-@click.argument("path")
+@click.argument("path", type=click.Path(exists=True, dir_okay=False))
 @click.option("--name")
 @click.option("--cache", is_flag=True)
 @click.option("--json", "_json", is_flag=True)
@@ -147,6 +236,7 @@ def events(obj: _Context, bucket_id: str):
 @click.option("--stop", default=now + td1yr, type=click.DateTime())
 @click.option(
     "--timezone",
+    callback=_validate_timezone,
     help="Time zone for start and stop options."
     " Must be a valid IANA identifier like e.g. 'Europe/Warsaw'."
     " Defaults to the system time zone.",
@@ -162,6 +252,7 @@ def query(
     timezone: str,
     name: Optional[str] = None,
 ):
+    _check_cache_name(cache, name)
     with open(path) as f:
         query = f.read()
 
@@ -225,6 +316,7 @@ def report(
     name: Optional[str] = None,
     limit: int = 10,
 ):
+    _check_cache_name(cache, name)
     logger.info(f"Querying between {start} and {stop}")
     bid_window = f"aw-watcher-window_{hostname}"
     bid_afk = f"aw-watcher-afk_{hostname}"
@@ -249,7 +341,9 @@ def report(
     query = queries.fullDesktopQuery(params)
     logger.debug("Query: \n" + queries.pretty_query(query))
 
-    result = obj.client.query(query, [(start, stop)], cache=cache or None, name=name)
+    result = _query_host(
+        obj.client, hostname, query, [(start, stop)], cache=cache or None, name=name
+    )
 
     # TODO: Print titles, apps, categories, with most time
     for period in result:
@@ -313,6 +407,7 @@ def canonical(
     format: str,
     name: Optional[str] = None,
 ):
+    _check_cache_name(cache, name)
     logger.info(f"Querying between {start} and {stop}")
     bid_window = f"aw-watcher-window_{hostname}"
     bid_afk = f"aw-watcher-afk_{hostname}"
@@ -334,7 +429,9 @@ def canonical(
     query = f"""{query}\n RETURN = events;"""
     logger.debug("Query: \n" + queries.pretty_query(query))
 
-    result = obj.client.query(query, [(start, stop)], cache=cache or None, name=name)
+    result = _query_host(
+        obj.client, hostname, query, [(start, stop)], cache=cache or None, name=name
+    )
 
     # TODO: Print titles, apps, categories, with most time
     for period in result:
@@ -412,6 +509,7 @@ def canonical(
 )
 @click.option(
     "--timezone",
+    callback=_validate_timezone,
     help="Time zone for start and stop options (for example, 'America/Chicago')",
 )
 @click.pass_obj
@@ -440,15 +538,7 @@ def summary(
         raise click.ClickException("--stop must be later than --start")
 
     buckets = obj.client.get_buckets()
-    for watcher in ("aw-watcher-window", "aw-watcher-afk"):
-        if not any(bid.startswith(f"{watcher}_{hostname}") for bid in buckets):
-            known = sorted(
-                bid.split("_", 1)[1] for bid in buckets if bid.startswith(f"{watcher}_")
-            )
-            raise click.ClickException(
-                f"No data from {watcher} for '{hostname}'. "
-                f"Computers with data: {', '.join(known) or 'none'}"
-            )
+    _check_host(buckets, hostname)
     # Also with --no-domains: a tab that plays sound counts as active, so the
     # totals would change without the browser.
     browser_buckets = find_browser_buckets(

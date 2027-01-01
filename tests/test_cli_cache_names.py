@@ -87,8 +87,8 @@ def test_named_cache_reaches_sdk_transport(command, transport):
     assert datetime.fromisoformat(stop).utcoffset() is not None
 
 
-def test_unnamed_cache_keeps_sdk_guard(command, transport):
+def test_unnamed_cache_asks_for_a_name(command, transport):
     result = invoke(command, "--cache")
-    assert result.exit_code != 0
-    assert "not allowed to do caching without a query name" in str(result.exception)
+    assert result.exit_code == 2
+    assert "add --name" in result.output
     assert transport == []
