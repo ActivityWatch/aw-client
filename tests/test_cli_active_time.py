@@ -37,13 +37,14 @@ def run(monkeypatch, command, browsers, computers=("desk",), pattern=None):
 
     # An hour of video; the keyboard was used for the first ten minutes. Both
     # browsers are in the window bucket, so a wrongly chosen one would count.
+    # Any bucket shows that there is another computer, not only a window bucket.
     for other in computers[1:]:
-        insert(f"aw-watcher-window_{other}", "currentwindow", other)
+        insert(f"aw-watcher-afk_{other}", "afkstatus", other)
     insert(
         "aw-watcher-window_desk",
         "currentwindow",
         "desk",
-        (0, 30, {"app": "Google Chrome", "title": "video"}),
+        (0, 30, {"app": "Google Chrome", "title": "video 2048"}),
         (30, 60, {"app": "Firefox", "title": "video"}),
     )
     insert(
@@ -125,7 +126,7 @@ def test_sound_in_a_tab_counts_as_active(
         ("", "0:10:00"),
         ("Firefox|Zoom", "0:40:00"),  # an app
         ("vid.o", "1:00:00"),  # a title
-        (2048, "0:10:00"),  # how older web UIs stored the text "2048"
+        (2048, "0:30:00"),  # a title; how older web UIs stored the text "2048"
         (RuntimeError("no settings"), "0:10:00"),
     ],
 )

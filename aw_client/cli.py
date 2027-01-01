@@ -17,6 +17,7 @@ import aw_client
 
 from . import queries
 from .classes import get_classes
+from .queries import _bucket_hostname
 from .summary import build_summary, find_browser_buckets, format_summary
 
 now = datetime.now(timezone.utc)
@@ -218,11 +219,8 @@ def _audible_browser_buckets(
     browser bucket; else the sound could come from another computer.
     """
     buckets = client.get_buckets()
-    computers = {
-        bucket.get("hostname")
-        for bucket in buckets.values()
-        if bucket.get("type") == "currentwindow"
-    }
+    computers = {_bucket_hostname(bid, bucket) for bid, bucket in buckets.items()}
+    computers.discard(None)
     return find_browser_buckets(buckets, hostname) or find_browser_buckets(
         buckets, hostname, include_legacy=computers == {hostname}
     )
