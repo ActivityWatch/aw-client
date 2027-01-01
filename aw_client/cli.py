@@ -208,6 +208,20 @@ def query(
             )
 
 
+def _audible_browser_buckets(
+    client: aw_client.ActivityWatchClient, hostname: str
+) -> List[str]:
+    """Browser buckets whose sound counts as activity, as on the Activity page.
+
+    Older browser extensions didn't know the computer's name. Their buckets are
+    used only when no bucket has this computer's.
+    """
+    buckets = client.get_buckets()
+    return find_browser_buckets(buckets, hostname) or find_browser_buckets(
+        buckets, hostname, include_legacy=True
+    )
+
+
 @main.command(help="Generate an activity report")
 @click.argument("hostname")
 @click.option("--name", help="Query name (required with --cache)")
@@ -234,11 +248,9 @@ def report(
     if not stop.tzinfo:
         stop = stop.astimezone()
 
-    bid_browsers: List[str] = []
-
     classes = get_classes(obj.client)
     params = queries.DesktopQueryParams(
-        bid_browsers=bid_browsers,
+        bid_browsers=_audible_browser_buckets(obj.client, hostname),
         classes=classes,
         filter_classes=[],
         filter_afk=True,
@@ -328,6 +340,10 @@ def canonical(
         queries.DesktopQueryParams(
             bid_window=bid_window,
             bid_afk=bid_afk,
+            bid_browsers=[
+                queries.escape_doublequote(bucket)
+                for bucket in _audible_browser_buckets(obj.client, hostname)
+            ],
             classes=classes,
         )
     )

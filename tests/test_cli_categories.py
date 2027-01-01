@@ -55,6 +55,7 @@ def test_commands_resolve_categories_on_selected_client(
     else:
         selected.get_setting.return_value = setting
     selected.query.return_value = []
+    selected.get_buckets.return_value = {}
     # Distinct fallback client exposes accidental reconstruction, even when
     # environment inheritance happens to select the same profile.
     other = Mock(spec=ActivityWatchClient)

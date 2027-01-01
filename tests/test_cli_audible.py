@@ -1,0 +1,100 @@
+"""Sound in a browser tab counts as activity in `report` and `canonical`."""
+
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from aw_core.models import Event
+from aw_datastore import Datastore
+from aw_datastore.storages import MemoryStorage
+from aw_query import query as run_query
+from click.testing import CliRunner
+
+from aw_client import cli
+
+START = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+
+
+def _to_json(value):
+    if isinstance(value, timedelta):
+        return value.total_seconds()
+    return value.isoformat()
+
+
+@pytest.mark.parametrize("command", ["report", "canonical"])
+@pytest.mark.parametrize(
+    "browsers, total",
+    [
+        # bucket ID -> (hostname, minutes with sound)
+        ({}, "0:10:00"),
+        ({"aw-watcher-web-chrome_desk": ("desk", 30)}, "0:30:00"),
+        # Old extensions don't know the computer's name.
+        ({"aw-watcher-web-chrome": ("unknown", 30)}, "0:30:00"),
+        # ... but are ignored when this computer has a browser bucket.
+        (
+            {
+                "aw-watcher-web-chrome_desk": ("desk", 20),
+                "aw-watcher-web-firefox": ("unknown", 40),
+            },
+            "0:20:00",
+        ),
+        ({"aw-watcher-web-chrome_other": ("other", 30)}, "0:10:00"),
+    ],
+)
+def test_sound_in_a_tab_counts_as_active(monkeypatch, command, browsers, total):
+    datastore = Datastore(MemoryStorage, testing=True)
+
+    def insert(bucket_id, bucket_type, hostname, *events):
+        bucket = datastore.create_bucket(bucket_id, bucket_type, "test", hostname)
+        for start, stop, data in events:
+            bucket.insert(
+                Event(
+                    timestamp=START + timedelta(minutes=start),
+                    duration=timedelta(minutes=stop - start),
+                    data=data,
+                )
+            )
+
+    # An hour of video; the keyboard was used for the first ten minutes. Both
+    # browsers are in the window bucket, so a wrongly chosen one would count.
+    insert(
+        "aw-watcher-window_desk",
+        "currentwindow",
+        "desk",
+        (0, 30, {"app": "Google Chrome", "title": "video"}),
+        (30, 60, {"app": "Firefox", "title": "video"}),
+    )
+    insert(
+        "aw-watcher-afk_desk",
+        "afkstatus",
+        "desk",
+        (0, 10, {"status": "not-afk"}),
+        (10, 60, {"status": "afk"}),
+    )
+    for bucket_id, (hostname, minutes) in browsers.items():
+        tab = {"url": "https://example.com/", "title": "video", "audible": True}
+        insert(bucket_id, "web.tab.current", hostname, (0, minutes, tab))
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_buckets(self):
+            return datastore.buckets()
+
+        def query(self, query, periods, **kwargs):
+            results = [
+                run_query("test", query, start, stop, datastore)
+                for start, stop in periods
+            ]
+            return json.loads(json.dumps(results, default=_to_json))
+
+    monkeypatch.setattr(cli.aw_client, "ActivityWatchClient", Client)
+    monkeypatch.setattr(cli, "get_classes", lambda *_: [])
+
+    result = CliRunner().invoke(
+        cli.main, [command, "desk", "--start", "2026-01-01", "--stop", "2026-01-03"]
+    )
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert result.output.split("Total duration:\t ")[1].strip() == total
