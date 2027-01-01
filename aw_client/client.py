@@ -26,7 +26,7 @@ from typing import (
     Tuple,
     Union,
 )
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 try:  # POSIX advisory locking; absent on Windows.
     import fcntl as _fcntl
@@ -252,6 +252,11 @@ def _accepts_timeout(post: Callable[..., Any]) -> bool:
         or (p.name == "timeout" and p.kind in (p.KEYWORD_ONLY, p.POSITIONAL_OR_KEYWORD))
         for p in params
     )
+
+
+def _bucket_path(bucket_id: str) -> str:
+    """The bucket's part of an address. Its name ends in the computer's, e.g. "Mac #2"."""
+    return "buckets/" + quote(bucket_id, safe="")
 
 
 def _callers_limit(timeout: Optional[float]) -> Dict[str, Any]:
@@ -526,7 +531,7 @@ class ActivityWatchClient:
         bucket_id: str,
         event_id: int,
     ) -> Optional[Event]:
-        endpoint = f"buckets/{bucket_id}/events/{event_id}"
+        endpoint = f"{_bucket_path(bucket_id)}/events/{event_id}"
         try:
             event = self._get(endpoint).json()
             return Event(**event)
@@ -543,7 +548,7 @@ class ActivityWatchClient:
         start: Optional[datetime] = None,
         end: Optional[datetime] = None,
     ) -> List[Event]:
-        endpoint = f"buckets/{bucket_id}/events"
+        endpoint = f"{_bucket_path(bucket_id)}/events"
 
         params = dict()  # type: Dict[str, str]
         if limit is not None:
@@ -557,7 +562,7 @@ class ActivityWatchClient:
         return [Event(**event) for event in events]
 
     def insert_event(self, bucket_id: str, event: Event) -> Optional[Event]:
-        endpoint = f"buckets/{bucket_id}/events"
+        endpoint = f"{_bucket_path(bucket_id)}/events"
         data = [event.to_json_dict()]
         response = self._post(endpoint, data)
         if response.json():
@@ -567,7 +572,7 @@ class ActivityWatchClient:
     def insert_events(
         self, bucket_id: str, events: List[Event]
     ) -> Optional[List[Event]]:
-        endpoint = f"buckets/{bucket_id}/events"
+        endpoint = f"{_bucket_path(bucket_id)}/events"
         data = [event.to_json_dict() for event in events]
         response = self._post(endpoint, data)
         if response.json():
@@ -575,7 +580,7 @@ class ActivityWatchClient:
         return None
 
     def delete_event(self, bucket_id: str, event_id: int) -> None:
-        endpoint = f"buckets/{bucket_id}/events/{event_id}"
+        endpoint = f"{_bucket_path(bucket_id)}/events/{event_id}"
         self._delete(endpoint)
 
     def delete_events(self, bucket_id: str, event_ids: List[int]) -> int:
@@ -585,7 +590,7 @@ class ActivityWatchClient:
         Unknown and duplicate ids are ignored. Returns the number of events
         that existed and were deleted.
         """
-        endpoint = f"buckets/{bucket_id}/events/delete"
+        endpoint = f"{_bucket_path(bucket_id)}/events/delete"
         return int(self._post(endpoint, {"ids": list(event_ids)}).json())
 
     def get_eventcount(
@@ -595,7 +600,7 @@ class ActivityWatchClient:
         start: Optional[datetime] = None,
         end: Optional[datetime] = None,
     ) -> int:
-        endpoint = f"buckets/{bucket_id}/events/count"
+        endpoint = f"{_bucket_path(bucket_id)}/events/count"
 
         params = dict()  # type: Dict[str, str]
         if start is not None:
@@ -627,7 +632,7 @@ class ActivityWatchClient:
               the function will in that case always returns None.
         """
 
-        endpoint = f"buckets/{bucket_id}/heartbeat?pulsetime={pulsetime}"
+        endpoint = f"{_bucket_path(bucket_id)}/heartbeat?pulsetime={pulsetime}"
         # 0 means "commit every merged heartbeat"; only None selects the default.
         _commit_interval = (
             commit_interval if commit_interval is not None else self.commit_interval
@@ -712,7 +717,7 @@ class ActivityWatchClient:
             self._warn_queue_before_connect()
             self.request_queue.register_bucket(bucket_id, event_type)
         else:
-            endpoint = f"buckets/{bucket_id}"
+            endpoint = _bucket_path(bucket_id)
             data = {
                 "client": self.client_name,
                 "hostname": self.client_hostname,
@@ -728,7 +733,7 @@ class ActivityWatchClient:
         Only older aw-server (Python) releases outside testing mode needed it
         and rejected the delete with 401 without it.
         """
-        self._delete(f"buckets/{bucket_id}" + ("?force=1" if force else ""))
+        self._delete(_bucket_path(bucket_id) + ("?force=1" if force else ""))
         # Otherwise the next reconnect would create it again.
         queue = self.request_queue
         queue._registered_buckets = [
@@ -745,7 +750,7 @@ class ActivityWatchClient:
         return self._get("export", **_callers_limit(timeout)).json()
 
     def export_bucket(self, bucket_id, *, timeout: Optional[float] = None) -> dict:
-        endpoint = f"buckets/{bucket_id}/export"
+        endpoint = f"{_bucket_path(bucket_id)}/export"
         return self._get(endpoint, **_callers_limit(timeout)).json()
 
     def import_bucket(self, bucket: dict, *, timeout: Optional[float] = None) -> None:
