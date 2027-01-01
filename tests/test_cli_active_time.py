@@ -1,4 +1,4 @@
-"""Sound in a browser tab counts as activity in `report` and `canonical`."""
+"""What counts as activity without the keyboard, in the commands that print totals."""
 
 import json
 from datetime import datetime, timedelta, timezone
@@ -21,32 +21,7 @@ def _to_json(value):
     return value.isoformat()
 
 
-@pytest.mark.parametrize("command", ["report", "canonical"])
-@pytest.mark.parametrize(
-    "browsers, total, computers",
-    [
-        # bucket ID -> (hostname, minutes with sound)
-        ({}, "0:10:00", ["desk"]),
-        ({"aw-watcher-web-chrome_desk": ("desk", 30)}, "0:30:00", ["desk"]),
-        # Old extensions don't know the computer's name.
-        ({"aw-watcher-web-chrome": ("unknown", 30)}, "0:30:00", ["desk"]),
-        # ... so with a second computer, the sound could be from there.
-        ({"aw-watcher-web-chrome": ("unknown", 30)}, "0:10:00", ["desk", "other"]),
-        # ... but are ignored when this computer has a browser bucket.
-        (
-            {
-                "aw-watcher-web-chrome_desk": ("desk", 20),
-                "aw-watcher-web-firefox": ("unknown", 40),
-            },
-            "0:20:00",
-            ["desk"],
-        ),
-        ({"aw-watcher-web-chrome_other": ("other", 30)}, "0:10:00", ["desk"]),
-    ],
-)
-def test_sound_in_a_tab_counts_as_active(
-    monkeypatch, command, browsers, total, computers
-):
+def run(monkeypatch, command, browsers, computers=("desk",), pattern=None):
     datastore = Datastore(MemoryStorage, testing=True)
 
     def insert(bucket_id, bucket_type, hostname, *events):
@@ -89,6 +64,12 @@ def test_sound_in_a_tab_counts_as_active(
         def get_buckets(self):
             return datastore.buckets()
 
+        def get_setting(self, key):
+            assert key == "always_active_pattern"
+            if isinstance(pattern, Exception):
+                raise pattern
+            return pattern
+
         def query(self, query, periods, **kwargs):
             results = [
                 run_query("test", query, start, stop, datastore)
@@ -102,6 +83,51 @@ def test_sound_in_a_tab_counts_as_active(
     result = CliRunner().invoke(
         cli.main, [command, "desk", "--start", "2026-01-01", "--stop", "2026-01-03"]
     )
-
     assert result.exit_code == 0, (result.output, result.exception)
-    assert result.output.split("Total duration:\t ")[1].strip() == total
+    label = "Active time:" if command == "summary" else "Total duration:"
+    return result.output.split(label)[1].split()[0]
+
+
+@pytest.mark.parametrize("command", ["report", "canonical"])
+@pytest.mark.parametrize(
+    "browsers, total, computers",
+    [
+        # bucket ID -> (hostname, minutes with sound)
+        ({}, "0:10:00", ["desk"]),
+        ({"aw-watcher-web-chrome_desk": ("desk", 30)}, "0:30:00", ["desk"]),
+        # Old extensions don't know the computer's name.
+        ({"aw-watcher-web-chrome": ("unknown", 30)}, "0:30:00", ["desk"]),
+        # ... so with a second computer, the sound could be from there.
+        ({"aw-watcher-web-chrome": ("unknown", 30)}, "0:10:00", ["desk", "other"]),
+        # ... but are ignored when this computer has a browser bucket.
+        (
+            {
+                "aw-watcher-web-chrome_desk": ("desk", 20),
+                "aw-watcher-web-firefox": ("unknown", 40),
+            },
+            "0:20:00",
+            ["desk"],
+        ),
+        ({"aw-watcher-web-chrome_other": ("other", 30)}, "0:10:00", ["desk"]),
+    ],
+)
+def test_sound_in_a_tab_counts_as_active(
+    monkeypatch, command, browsers, total, computers
+):
+    assert run(monkeypatch, command, browsers, computers) == total
+
+
+@pytest.mark.parametrize("command", ["report", "canonical", "summary"])
+@pytest.mark.parametrize(
+    "pattern, total",
+    [
+        (None, "0:10:00"),
+        ("", "0:10:00"),
+        ("Firefox|Zoom", "0:40:00"),  # an app
+        ("vid.o", "1:00:00"),  # a title
+        (2048, "0:10:00"),  # how older web UIs stored the text "2048"
+        (RuntimeError("no settings"), "0:10:00"),
+    ],
+)
+def test_always_active_pattern_from_the_settings(monkeypatch, command, pattern, total):
+    assert run(monkeypatch, command, {}, pattern=pattern) == total

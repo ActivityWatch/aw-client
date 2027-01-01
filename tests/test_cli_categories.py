@@ -53,7 +53,7 @@ def test_commands_resolve_categories_on_selected_client(
             "synthetic unavailable settings"
         )
     else:
-        selected.get_setting.return_value = setting
+        selected.get_setting.side_effect = {"classes": setting}.get
     selected.query.return_value = []
     selected.get_buckets.return_value = {}
     # Distinct fallback client exposes accidental reconstruction, even when
@@ -71,7 +71,10 @@ def test_commands_resolve_categories_on_selected_client(
 
     assert result.exit_code == 0, (result.output, result.exception)
     factory.assert_called_once_with(**expected, request_timeout=None)
-    selected.get_setting.assert_called_once_with("classes")
+    assert [call.args for call in selected.get_setting.call_args_list] == [
+        ("classes",),
+        ("always_active_pattern",),
+    ]
     other.get_setting.assert_not_called()
     query = selected.query.call_args.args[0]
     if setting == SAVED_CLASSES:

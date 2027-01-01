@@ -228,6 +228,19 @@ def _audible_browser_buckets(
     )
 
 
+def _always_active_pattern(client: aw_client.ActivityWatchClient) -> Optional[str]:
+    """Apps and titles that always count as activity, from the web UI's settings."""
+    try:
+        pattern = client.get_setting("always_active_pattern")
+    except Exception:
+        logger.warning("Failed to get the always active pattern, continuing without it")
+        return None
+    if pattern is None or isinstance(pattern, str):
+        return pattern
+    # Older versions of the web UI stored a pattern like `2048` as a number.
+    return json.dumps(pattern)
+
+
 @main.command(help="Generate an activity report")
 @click.argument("hostname")
 @click.option("--name", help="Query name (required with --cache)")
@@ -261,6 +274,7 @@ def report(
         filter_classes=[],
         filter_afk=True,
         include_audible=True,
+        always_active_pattern=_always_active_pattern(obj.client),
         bid_window=bid_window,
         bid_afk=bid_afk,
     )
@@ -346,6 +360,7 @@ def canonical(
         queries.DesktopQueryParams(
             bid_window=bid_window,
             bid_afk=bid_afk,
+            always_active_pattern=_always_active_pattern(obj.client),
             # Unlike fullDesktopQuery, canonicalEvents doesn't escape IDs itself.
             bid_browsers=[
                 queries.escape_doublequote(bucket)
@@ -481,6 +496,7 @@ def summary(
         bid_window=f"aw-watcher-window_{hostname}",
         bid_afk=f"aw-watcher-afk_{hostname}",
         bid_browsers=browser_buckets,
+        always_active_pattern=_always_active_pattern(obj.client),
         classes=get_classes(obj.client),
     )
     query = queries.privacySummary(params, limit=limit)
