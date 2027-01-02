@@ -1,96 +1,102 @@
 """
-Sends an email with a summary report (WIP)
+Emails you a report: whatever it gets on stdin, for example the output of `aw-client summary`.
 
-For now, it just sends stdin.
-In the future, it will generate a pretty email and send that.
+Set these environment variables (your email provider's help pages list its SMTP server):
 
-Requires that an SMTP server is configured through environment variables.
+  EMAIL_TO       who gets the report
+  SMTP_SERVER    for example smtp.example.org
+  SMTP_USERNAME  usually your email address
+  SMTP_PASSWORD  many providers want an "app password" here, not your normal one
+  SMTP_PORT      optional, default 465. With any other port, such as 587, STARTTLS is used.
+  EMAIL_FROM     optional, needed if your SMTP_USERNAME is not an email address
 
-Example usage:
+`aw-client summary` is newer than aw-client 0.5.15. If you don't have it yet:
 
-  $ env OUTPUT_HTML=true python3 examples/working_hours.py | python3 examples/email_report.py
+  $ pip install "aw-client @ https://github.com/ActivityWatch/aw-client/archive/master.zip"
+
+The last 24 hours, with the time per category, app and website, but no window titles:
+
+  $ aw-client summary "$(hostname)" | python3 examples/email_report.py
+
+The last seven days (on macOS, write `date -v-7d +%F`):
+
+  $ aw-client summary "$(hostname)" --start "$(date -d '7 days ago' +%F)" | python3 examples/email_report.py
+
+To get it regularly, put the variables and that line into a script, and start the script from
+cron, a systemd timer or the Windows Task Scheduler. (Directly in a crontab, a % ends the line.)
 """
 
-import smtplib
+import html
 import os
+import smtplib
+import ssl
 import sys
-from dataclasses import dataclass
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
+from email.message import EmailMessage
+from email.utils import formatdate
 
 
-@dataclass
-class Recipient:
-    name: str
-    email: str
+def require_env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        sys.exit(f"Not sent: the environment variable {name} is not set")
+    return value
 
 
-def create_msg(
-    sender: Recipient,
-    receiver: Recipient,
-    subject: str,
-    text: str,
-    html=None,
-) -> MIMEMultipart:
-    """Based on https://stackoverflow.com/a/882770/965332"""
-    msg = MIMEMultipart("alternative")
+def create_msg(sender: str, receiver: str, subject: str, text: str) -> EmailMessage:
+    msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = sender.email
-    msg["To"] = receiver.email
-
-    # Record the MIME types of both parts - text/plain and text/html.
-    # Also attach parts into message container.
-    # According to RFC 2046, the last part of a multipart message, in this case
-    # the HTML message, is best and preferred.
-    msg.attach(MIMEText(text, "plain"))
-    if html:
-        msg.attach(MIMEText(html, "html"))
-
+    msg["From"] = sender
+    msg["To"] = receiver
+    msg["Date"] = formatdate(localtime=True)
+    msg.set_content(text)
+    # The columns of a table only line up in a fixed-width font
+    msg.add_alternative(f"<pre>{html.escape(text)}</pre>", subtype="html")
     return msg
 
 
-def main(read_stdin=True) -> None:
-    smtp_server = os.environ["SMTP_SERVER"].strip()
-    smtp_username = os.environ["SMTP_USERNAME"].strip()
-    smtp_password = os.environ["SMTP_PASSWORD"].strip()
-
-    assert smtp_server, "Environment variable SMTP_SERVER not set"
-    assert smtp_username, "Environment variable SMTP_USERNAME not set"
-    assert smtp_password, "Environment variable SMTP_PASSWORD not set"
-
-    sender = Recipient("ActivityWatch (automated script)", "noreply@activitywatch.net")
-    receiver = Recipient("Erik Bjäreholt", "erik.bjareholt@gmail.com")
-
-    if read_stdin:
-        # Accepts input from stdin
-        text = sys.stdin.read()
+def send(
+    msg: EmailMessage, server: str, port: int, username: str, password: str
+) -> None:
+    # Without a context, smtplib doesn't check whose server gets the password
+    context = ssl.create_default_context()
+    smtp: smtplib.SMTP
+    if port == 465:
+        smtp = smtplib.SMTP_SSL(server, port, timeout=60, context=context)
     else:
-        text = "Just a test. ActivityWatch stats will go here."
+        smtp = smtplib.SMTP(server, port, timeout=60)
+    with smtp:
+        if port != 465:
+            smtp.starttls(context=context)
+        smtp.login(username, password)
+        smtp.send_message(msg)
 
-    text = text.replace("\n\n", "<hr>")
-    # text = text.replace("\n\n", "<br>")
-    # Create the body of the message (a plain-text and an HTML version).
-    html = f"""\
-    <html>
-      <head></head>
-      <body>
-        <p>{text}</p>
-      </body>
-    </html>
-    """
 
-    subject = "Example report from aw-client"
-    msg = create_msg(sender, receiver, subject, text, html)
+def main() -> None:
+    receiver = require_env("EMAIL_TO")
+    server = require_env("SMTP_SERVER")
+    username = require_env("SMTP_USERNAME")
+    password = require_env("SMTP_PASSWORD")
+    port = os.environ.get("SMTP_PORT", "").strip() or "465"
+    if not (port.isdecimal() and 0 < int(port) < 65536):
+        sys.exit(f"Not sent: SMTP_PORT should be a number such as 587, not {port!r}")
+    if not (username + password).isascii():
+        sys.exit(
+            "Not sent: SMTP_USERNAME or SMTP_PASSWORD has a letter that can't be used to log in, such as ä"
+        )
+    sender = os.environ.get("EMAIL_FROM") or username
+    if "@" not in sender:
+        sys.exit("Not sent: set EMAIL_FROM, SMTP_USERNAME is not an email address")
+
+    text = sys.stdin.read()
+    if not text.strip():
+        sys.exit("Not sent: the report is empty, see the error above")
 
     try:
-        with smtplib.SMTP_SSL(smtp_server, 465) as smtp:
-            smtp.login(smtp_username, smtp_password)
-            smtp.send_message(msg)
-            smtp.quit()
-            print("Successfully sent email")
-    except smtplib.SMTPException as e:
-        print("Error: unable to send email")
-        print(e)
+        msg = create_msg(sender, receiver, "Your ActivityWatch report", text)
+        send(msg, server, int(port), username, password)
+    except (OSError, ValueError, smtplib.SMTPException) as e:
+        sys.exit(f"Not sent: {e}")
+    print(f"Sent to {receiver}")
 
 
 if __name__ == "__main__":
