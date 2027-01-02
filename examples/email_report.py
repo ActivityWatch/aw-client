@@ -54,7 +54,9 @@ def create_msg(sender: str, receiver: str, subject: str, text: str) -> EmailMess
     return msg
 
 
-def send(msg: EmailMessage, server: str, port: int, username: str, password: str):
+def send(
+    msg: EmailMessage, server: str, port: int, username: str, password: str
+) -> None:
     # Without a context, smtplib doesn't check whose server gets the password
     context = ssl.create_default_context()
     smtp: smtplib.SMTP
@@ -74,7 +76,13 @@ def main() -> None:
     server = require_env("SMTP_SERVER")
     username = require_env("SMTP_USERNAME")
     password = require_env("SMTP_PASSWORD")
-    port = int(os.environ.get("SMTP_PORT") or 465)
+    port = os.environ.get("SMTP_PORT", "").strip() or "465"
+    if not (port.isdecimal() and 0 < int(port) < 65536):
+        sys.exit(f"Not sent: SMTP_PORT should be a number such as 587, not {port!r}")
+    if not (username + password).isascii():
+        sys.exit(
+            "Not sent: SMTP_USERNAME or SMTP_PASSWORD has a letter that can't be used to log in, such as ä"
+        )
     sender = os.environ.get("EMAIL_FROM") or username
     if "@" not in sender:
         sys.exit("Not sent: set EMAIL_FROM, SMTP_USERNAME is not an email address")
@@ -83,10 +91,10 @@ def main() -> None:
     if not text.strip():
         sys.exit("Not sent: the report is empty, see the error above")
 
-    msg = create_msg(sender, receiver, "Your ActivityWatch report", text)
     try:
-        send(msg, server, port, username, password)
-    except (OSError, smtplib.SMTPException) as e:
+        msg = create_msg(sender, receiver, "Your ActivityWatch report", text)
+        send(msg, server, int(port), username, password)
+    except (OSError, ValueError, smtplib.SMTPException) as e:
         sys.exit(f"Not sent: {e}")
     print(f"Sent to {receiver}")
 

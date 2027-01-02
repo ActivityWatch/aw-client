@@ -99,6 +99,10 @@ def test_other_ports_encrypt_before_the_password(run):
     [
         (REPORT, {"EMAIL_TO": ""}, "EMAIL_TO"),
         (REPORT, {"SMTP_USERNAME": "login"}, "EMAIL_FROM"),
+        (REPORT, {"SMTP_PORT": "587s"}, "SMTP_PORT"),
+        (REPORT, {"SMTP_PORT": "70000"}, "SMTP_PORT"),
+        (REPORT, {"SMTP_PASSWORD": "lösen"}, "SMTP_PASSWORD"),
+        (REPORT, {"EMAIL_TO": "me@example.org\nyou@example.org"}, "Not sent"),
         # `aw-client summary` failed: cron would send an empty mail every week
         ("\n", {}, "empty"),
     ],
