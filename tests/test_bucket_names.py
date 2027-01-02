@@ -67,7 +67,9 @@ def test_requests_reach_the_bucket_of_any_computer(
     # Nothing of the developer's own config or data directory is read or written.
     config = tomlkit.parse(default_config)
     monkeypatch.setattr(client_module, "load_config", lambda: config)
-    monkeypatch.setattr(client_module, "SingleInstance", lambda name: object())
+    monkeypatch.setattr(
+        client_module, "SingleInstance", lambda name, lockfile: object()
+    )
     monkeypatch.setattr(client_module, "get_data_dir", lambda *args: str(tmp_path))
     monkeypatch.setattr(
         client_module, "load_local_server_api_key", lambda *args, **kwargs: None

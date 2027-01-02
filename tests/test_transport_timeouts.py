@@ -19,7 +19,7 @@ def isolated_client(monkeypatch, tmp_path):
     monkeypatch.setattr(
         client_module, "load_config", lambda: tomlkit.parse(default_config)
     )
-    monkeypatch.setattr(client_module, "SingleInstance", lambda name: name)
+    monkeypatch.setattr(client_module, "SingleInstance", lambda name, lockfile: name)
     monkeypatch.setattr(client_module, "get_data_dir", lambda *args: str(tmp_path))
     monkeypatch.setattr(
         client_module, "load_local_server_api_key", lambda *a, **kw: None

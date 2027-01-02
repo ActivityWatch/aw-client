@@ -53,7 +53,7 @@ from .profile import (
     profile_suffix,
     resolve_profile,
 )
-from .singleinstance import SingleInstance
+from .singleinstance import SingleInstance, get_lockfile
 
 # Per-bucket cap on heartbeats held in memory while queue writes fail (e.g. disk full)
 _MAX_UNQUEUED_HEARTBEATS = 1000
@@ -396,7 +396,12 @@ class ActivityWatchClient:
             # reverse-proxy prefixes may identify different server instances.
             url_id = hashlib.sha256(self.server_address.encode()).hexdigest()
             instance_name = f"{self.client_name}-at-url-{url_id}"
-        self.instance = SingleInstance(instance_name)
+        # Claimed by the first call that reports something, see _claim_name.
+        # The path is fixed here: another client may switch the profile before that.
+        self._instance_name = instance_name
+        self._lockfile = get_lockfile(instance_name)
+        self.instance: Optional[SingleInstance] = None
+        self._claiming = threading.Lock()
 
         self.commit_interval = client_config["commit_interval"]
         # The longer offline interval replaces only the shipped default. A
@@ -413,6 +418,20 @@ class ActivityWatchClient:
         self._unqueued_heartbeats = {}  # type: Dict[str, Deque[Tuple[str, dict]]]
         self._dropped_heartbeats = {}  # type: Dict[str, int]
         self._warned_queue_before_connect = False
+
+    def _claim_name(self) -> None:
+        """Exit if another process already reports under this client's name.
+
+        Two copies of a watcher would fill the same buckets and share one queue
+        file. A client that only reads can't do harm, so it never gets here, and
+        a script may run twice at the same time.
+        """
+        # One at a time: a second lock on the same file would succeed in this
+        # process, and closing it would release the first one too.
+        with self._claiming:
+            if self.instance is not None:
+                return
+            self.instance = SingleInstance(self._instance_name, self._lockfile)
 
     #
     #   Get/Post base requests
@@ -562,6 +581,7 @@ class ActivityWatchClient:
         return [Event(**event) for event in events]
 
     def insert_event(self, bucket_id: str, event: Event) -> Optional[Event]:
+        self._claim_name()
         endpoint = f"{_bucket_path(bucket_id)}/events"
         data = [event.to_json_dict()]
         response = self._post(endpoint, data)
@@ -572,6 +592,7 @@ class ActivityWatchClient:
     def insert_events(
         self, bucket_id: str, events: List[Event]
     ) -> Optional[List[Event]]:
+        self._claim_name()
         endpoint = f"{_bucket_path(bucket_id)}/events"
         data = [event.to_json_dict() for event in events]
         response = self._post(endpoint, data)
@@ -632,6 +653,7 @@ class ActivityWatchClient:
               the function will in that case always returns None.
         """
 
+        self._claim_name()
         endpoint = f"{_bucket_path(bucket_id)}/heartbeat?pulsetime={pulsetime}"
         # 0 means "commit every merged heartbeat"; only None selects the default.
         _commit_interval = (
@@ -713,6 +735,7 @@ class ActivityWatchClient:
         return self._get("buckets/").json()
 
     def create_bucket(self, bucket_id: str, event_type: str, queued=False):
+        self._claim_name()
         if queued:
             self._warn_queue_before_connect()
             self.request_queue.register_bucket(bucket_id, event_type)
@@ -828,6 +851,7 @@ class ActivityWatchClient:
         self.disconnect()
 
     def connect(self):
+        self._claim_name()
         if not self.request_queue.is_alive():
             self.request_queue.start()
 

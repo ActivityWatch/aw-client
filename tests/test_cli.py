@@ -33,7 +33,9 @@ def test_query_uses_local_time_without_timezone(
             "client": {"commit_interval": 10},
         },
     )
-    monkeypatch.setattr(client_module, "SingleInstance", lambda name: object())
+    monkeypatch.setattr(
+        client_module, "SingleInstance", lambda name, lockfile: object()
+    )
     monkeypatch.setattr(client_module, "RequestQueue", lambda client: object())
     monkeypatch.setattr(
         client_module, "load_local_server_api_key", lambda *a, **kw: None

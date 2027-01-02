@@ -69,7 +69,9 @@ def test_client_sends_authorization_header_for_local_server(tmp_path, monkeypatc
         "config.toml",
         'port = 5600\n\n[auth]\napi_key = "secret123"\n',
     )
-    monkeypatch.setattr(client_module, "SingleInstance", lambda name: object())
+    monkeypatch.setattr(
+        client_module, "SingleInstance", lambda name, lockfile: object()
+    )
 
     captured = {}
 
@@ -93,7 +95,9 @@ def test_client_skips_authorization_header_for_remote_server(tmp_path, monkeypat
         "config.toml",
         'port = 5600\n\n[auth]\napi_key = "secret123"\n',
     )
-    monkeypatch.setattr(client_module, "SingleInstance", lambda name: object())
+    monkeypatch.setattr(
+        client_module, "SingleInstance", lambda name, lockfile: object()
+    )
 
     captured = {}
 
