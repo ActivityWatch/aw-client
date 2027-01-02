@@ -263,9 +263,14 @@ def test_one_mistyped_field_is_named_before_the_question(redact, monkeypatch, ca
     client = LocalClient()
     monkeypatch.setattr(redact, "aw", client, raising=False)
 
+    shown_before_question = []
+
     def answer(_):
-        assert "No Url here, only: title, url" in capsys.readouterr().out
+        shown_before_question.append(capsys.readouterr().out)
         return "n"
 
     monkeypatch.setattr("builtins.input", answer)
     redact._redact_bucket("test", "secret", ["title", "Url"])
+
+    (shown,) = shown_before_question
+    assert "No Url here, only: title, url" in shown
