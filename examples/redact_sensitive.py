@@ -1,6 +1,17 @@
 """
 Interactive script to redact sensitive data.
 
+Shows what it would change; add --wet to change it. With --field, only that
+part of an event is searched and replaced. To remove every window and page title
+and web address, but keep the apps and times:
+
+    python3 redact_sensitive.py --field title --field url
+
+and answer "*", "regex" and "." (a dot matches any text). Turn off the recording
+of titles first, or new ones keep coming in:
+https://docs.activitywatch.net/en/latest/features/filtering-data.html
+That page also says how to remove the old text from the database file.
+
 Back up/export your history before running with --wet; deletes cannot be undone.
 
 Wet runs replace each matching event by inserting the redacted copy first
@@ -19,12 +30,15 @@ Issues/improvements:
 
 """
 
+import argparse
+import io
 import re
 import sys
 from copy import deepcopy
 from typing import (
     cast,
     List,
+    Optional,
     Pattern,
     Set,
     Union,
@@ -40,11 +54,32 @@ DRYRUN = True
 
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="Redact sensitive data.", allow_abbrev=False
+    )
+    parser.add_argument(
+        "--wet", action="store_true", help="change the events, not only show them"
+    )
+    parser.add_argument(
+        "--field",
+        action="append",
+        metavar="NAME",
+        help="only search and replace this field, such as title or url (can be repeated)",
+    )
+    parser.add_argument(
+        "--testing", action="store_true", help="use the server in testing mode"
+    )
+    args = parser.parse_args()
+
+    # A title with a character the terminal can't show must not stop a run halfway
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="backslashreplace")
+
     global DRYRUN
-    DRYRUN = "--wet" not in sys.argv
+    DRYRUN = not args.wet
 
     global aw
-    aw = ActivityWatchClient(testing=True)
+    aw = ActivityWatchClient("redact-sensitive", testing=args.testing)
 
     buckets = aw.get_buckets()
     print("Buckets: ")
@@ -87,30 +122,41 @@ def main():
         for bucket_id in buckets.keys():
             if bucket_id.startswith("aw-watcher-afk"):
                 continue
-            _redact_bucket(bucket_id, pattern)
+            _redact_bucket(bucket_id, pattern, args.field)
     else:
-        _redact_bucket(bid_to_redact, pattern)
+        _redact_bucket(bid_to_redact, pattern, args.field)
 
 
-def _redact_bucket(bucket_id: str, pattern: Union[str, Pattern]):
+def _redact_bucket(
+    bucket_id: str, pattern: Union[str, Pattern], fields: Optional[List[str]] = None
+):
     print(f"\nChecking bucket: {bucket_id}")
 
     global aw
     events = aw.get_events(bucket_id, limit=-1)
-    sensitive_ids = _find_sensitive(events, pattern)
+    sensitive_ids = _find_sensitive(events, pattern, fields)
     print(f"Found {len(sensitive_ids)} sensitive events")
 
     if not sensitive_ids:
+        names = {name for e in events for name in e.data}
+        if fields and names and not names.intersection(fields):
+            print(f"No {' or '.join(fields)} here, only: {', '.join(sorted(names))}")
         return
 
     yes_redact = input(
         f"Do you want to replace all the matching strings with '{REDACTED}'? (y/N): "
     )
-    if yes_redact == "y":
+    if yes_redact.strip().lower() not in ("y", "yes"):
+        print("Left as it is")
+    else:
+        # Read again: the newest event may have grown while the question waited.
+        # It comes first, so it is replaced before it can grow much more.
+        events = aw.get_events(bucket_id, limit=-1)
+        sensitive_ids = _find_sensitive(events, pattern, fields)
         for e in events:
             if e.id in sensitive_ids:
                 e_before = e
-                e = _redact_event(e, pattern)
+                e = _redact_event(e, pattern, fields)
                 print(f"\nData before: {e_before.data}")
                 print(f"Data after:  {e.data}")
 
@@ -136,21 +182,19 @@ def _replace_event(bucket_id: str, original: Event, redacted: Event) -> None:
         raise
 
 
-def _check_event(e: Event, pattern: Union[str, Pattern]) -> bool:
-    for v in e.data.values():
-        if isinstance(v, str):
-            if isinstance(pattern, str):
-                if pattern in v.lower():
-                    return True
-            else:
-                if pattern.search(v):
-                    return True
-    return False
+def _check_event(
+    e: Event, pattern: Union[str, Pattern], fields: Optional[List[str]] = None
+) -> bool:
+    return _redact_event(e, pattern, fields).data != e.data
 
 
-def _redact_event(e: Event, pattern: Union[str, Pattern]) -> Event:
+def _redact_event(
+    e: Event, pattern: Union[str, Pattern], fields: Optional[List[str]] = None
+) -> Event:
     e = deepcopy(e)
     for k, v in e.data.items():
+        if fields and k not in fields:
+            continue
         if isinstance(v, str):
             if isinstance(pattern, str):
                 if pattern in v.lower():
@@ -161,13 +205,12 @@ def _redact_event(e: Event, pattern: Union[str, Pattern]) -> Event:
     return e
 
 
-def _find_sensitive(el: List[Event], pattern: Union[str, Pattern]) -> Set:
-    sensitive_ids = set()
-    for e in el:
-        if _check_event(e, pattern):
-            sensitive_ids.add(e.id)
-
-    return sensitive_ids
+def _find_sensitive(
+    el: List[Event],
+    pattern: Union[str, Pattern],
+    fields: Optional[List[str]] = None,
+) -> Set:
+    return {e.id for e in el if _check_event(e, pattern, fields)}
 
 
 if __name__ == "__main__":

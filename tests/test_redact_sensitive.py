@@ -103,11 +103,11 @@ def test_regex_input_preserves_nondigit_class(redact, monkeypatch):
     client = LocalClient()
     answers = iter(["test", "regex", r"\D+", ""])
     selected = []
-    monkeypatch.setattr(redact.sys, "argv", ["redact_sensitive.py"])
-    monkeypatch.setattr(redact, "ActivityWatchClient", lambda **_: client)
+    monkeypatch.setattr("sys.argv", ["redact_sensitive.py"])
+    monkeypatch.setattr(redact, "ActivityWatchClient", lambda *_, **__: client)
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
     monkeypatch.setattr(
-        redact, "_redact_bucket", lambda _, pattern: selected.append(pattern)
+        redact, "_redact_bucket", lambda _, pattern, __: selected.append(pattern)
     )
 
     redact.main()
@@ -172,8 +172,8 @@ def test_main_defaults_to_dry_run_and_warns_about_raw_output(
     client = LocalClient()
     answers = iter(["test", "string", "SeCrEt", "", "y"])
     monkeypatch.setattr(redact, "DRYRUN", False)
-    monkeypatch.setattr(redact.sys, "argv", ["redact_sensitive.py"])
-    monkeypatch.setattr(redact, "ActivityWatchClient", lambda **_: client)
+    monkeypatch.setattr("sys.argv", ["redact_sensitive.py"])
+    monkeypatch.setattr(redact, "ActivityWatchClient", lambda *_, **__: client)
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
 
     redact.main()
@@ -184,3 +184,75 @@ def test_main_defaults_to_dry_run_and_warns_about_raw_output(
     assert "Found 1 sensitive events" in output
     assert "'title': 'REDACTED'" in output
     assert "captured logs are not sanitized" in output
+
+
+def _run_main(redact, monkeypatch, client, *args):
+    """Answer the questions as somebody who wants every text gone."""
+    opened = []
+    answers = iter(["*", "regex", ".", "", "y"])
+    monkeypatch.setattr("sys.argv", ["redact_sensitive.py", *args])
+
+    def connect(*_, testing):
+        opened.append(testing)
+        return client
+
+    monkeypatch.setattr(redact, "ActivityWatchClient", connect)
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    redact.main()
+    return opened
+
+
+@pytest.mark.parametrize("fields", [["title"], ["title", "url"]])
+def test_field_removes_every_such_text_and_keeps_the_rest(redact, monkeypatch, fields):
+    client = LocalClient()
+    before = {"app": "vlc", "title": "secret", "url": "secret"}
+    client.events[0].data = dict(before)
+    args = [arg for field in fields for arg in ("--field", field)]
+
+    _run_main(redact, monkeypatch, client, "--wet", *args)
+
+    (event,) = client.events
+    assert event.data == {**before, **dict.fromkeys(fields, redact.REDACTED)}
+
+
+def test_second_run_leaves_redacted_events_alone(redact, monkeypatch):
+    client = LocalClient()
+    client.events[0].data = {"app": "vlc", "title": redact.REDACTED}
+
+    _run_main(redact, monkeypatch, client, "--wet", "--field", "title")
+
+    assert client.writes == []
+
+
+def test_uses_the_real_server_and_changes_nothing_by_default(redact, monkeypatch):
+    client = LocalClient()
+
+    assert _run_main(redact, monkeypatch, client) == [False]
+    assert client.writes == []
+    assert _run_main(redact, monkeypatch, client, "--testing") == [True]
+
+
+def test_time_recorded_while_the_question_waits_is_kept(redact, monkeypatch):
+    client = LocalClient()
+    monkeypatch.setattr(redact, "aw", client, raising=False)
+    monkeypatch.setattr(redact, "DRYRUN", False)
+
+    def answer_late(_):
+        client.events[0].duration = 600
+        return "yes"
+
+    monkeypatch.setattr("builtins.input", answer_late)
+    redact._redact_bucket("test", "secret")
+
+    (event,) = client.events
+    assert event.data["title"] == redact.REDACTED
+    assert event.duration.total_seconds() == 600
+
+
+def test_mistyped_field_is_named(redact, monkeypatch, capsys):
+    client = LocalClient()
+
+    _run_main(redact, monkeypatch, client, "--wet", "--field", "Title")
+
+    assert client.writes == []
+    assert "No Title here, only: title, url" in capsys.readouterr().out
