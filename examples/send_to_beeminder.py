@@ -258,9 +258,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    if not args.dry_run:
-        username = require_env("BEEMINDER_USERNAME")
-        token = require_env("BEEMINDER_TOKEN")
+    username = "" if args.dry_run else require_env("BEEMINDER_USERNAME")
+    token = "" if args.dry_run else require_env("BEEMINDER_TOKEN")
     try:
         hours = hours_per_day(ActivityWatchClient("send-to-beeminder"), args)
         for day, value in hours.items():
