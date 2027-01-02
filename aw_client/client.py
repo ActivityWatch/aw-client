@@ -401,6 +401,7 @@ class ActivityWatchClient:
         self._instance_name = instance_name
         self._lockfile = get_lockfile(instance_name)
         self.instance: Optional[SingleInstance] = None
+        self._claiming = threading.Lock()
 
         self.commit_interval = client_config["commit_interval"]
         # The longer offline interval replaces only the shipped default. A
@@ -425,7 +426,11 @@ class ActivityWatchClient:
         file. A client that only reads can't do harm, so it never gets here, and
         a script may run twice at the same time.
         """
-        if self.instance is None:
+        # One at a time: a second lock on the same file would succeed in this
+        # process, and closing it would release the first one too.
+        with self._claiming:
+            if self.instance is not None:
+                return
             self.instance = SingleInstance(self._instance_name, self._lockfile)
 
     #
@@ -576,6 +581,7 @@ class ActivityWatchClient:
         return [Event(**event) for event in events]
 
     def insert_event(self, bucket_id: str, event: Event) -> Optional[Event]:
+        self._claim_name()
         endpoint = f"{_bucket_path(bucket_id)}/events"
         data = [event.to_json_dict()]
         response = self._post(endpoint, data)
@@ -586,6 +592,7 @@ class ActivityWatchClient:
     def insert_events(
         self, bucket_id: str, events: List[Event]
     ) -> Optional[List[Event]]:
+        self._claim_name()
         endpoint = f"{_bucket_path(bucket_id)}/events"
         data = [event.to_json_dict() for event in events]
         response = self._post(endpoint, data)

@@ -2,6 +2,7 @@ import errno
 import os
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -141,10 +142,16 @@ if sys.argv[1] == "connect":
     client.connect()
 elif sys.argv[1] == "create_bucket":
     client.create_bucket("b", "test", queued=True)
-elif sys.argv[1] == "heartbeat":
+elif sys.argv[1] != "read":
     from datetime import datetime, timezone
     from aw_core.models import Event
-    client.heartbeat("b", Event(timestamp=datetime.now(timezone.utc)), 1, queued=True)
+    event = Event(timestamp=datetime.now(timezone.utc))
+    if sys.argv[1] == "heartbeat":
+        client.heartbeat("b", event, 1, queued=True)
+    elif sys.argv[1] == "insert_event":
+        client.insert_event("b", event)
+    elif sys.argv[1] == "insert_events":
+        client.insert_events("b", [event])
 print("went on", flush=True)
 if sys.argv[1] == "connect":
     sys.stdin.read()
@@ -168,6 +175,8 @@ def test_only_a_client_that_reports_needs_its_name_for_itself(tmp_path):
         text=True,
     )
     assert watcher.stdin and watcher.stdout
+    too_long = threading.Timer(60, watcher.kill)  # ends a readline() that waits
+    too_long.start()
     try:
         assert watcher.stdout.readline() == "created\n"
         assert watcher.stdout.readline() == "went on\n"
@@ -175,7 +184,13 @@ def test_only_a_client_that_reports_needs_its_name_for_itself(tmp_path):
             command("read"), env=env, capture_output=True, text=True, timeout=30
         )
         assert (reader.returncode, reader.stdout) == (0, "created\nwent on\n")
-        for action in ("connect", "create_bucket", "heartbeat"):
+        for action in (
+            "connect",
+            "create_bucket",
+            "heartbeat",
+            "insert_event",
+            "insert_events",
+        ):
             second = subprocess.run(
                 command(action), env=env, capture_output=True, text=True, timeout=30
             )
@@ -183,8 +198,12 @@ def test_only_a_client_that_reports_needs_its_name_for_itself(tmp_path):
             assert second.stdout == "created\n", action
             assert "Another instance is already running" in second.stderr
     finally:
+        too_long.cancel()
         watcher.stdin.close()
-        watcher.wait(timeout=30)
+        try:
+            watcher.wait(timeout=30)
+        finally:
+            watcher.kill()
 
 
 def test_the_lock_stays_in_the_profile_the_client_was_created_in(tmp_path, monkeypatch):
@@ -201,3 +220,21 @@ def test_the_lock_stays_in_the_profile_the_client_was_created_in(tmp_path, monke
     client._claim_name()
     assert client.instance is not None
     assert client.instance.lockfile.startswith(str(tmp_path / "default"))
+
+
+def test_threads_that_report_first_at_the_same_time_take_one_lock(monkeypatch):
+    taken = []
+
+    def slow_lock(name, lockfile):
+        taken.append(lockfile)
+        time.sleep(0.1)
+        return object()
+
+    monkeypatch.setattr("aw_client.client.SingleInstance", slow_lock)
+    client = ActivityWatchClient("threads-test", testing=True)
+    threads = [threading.Thread(target=client._claim_name) for _ in range(5)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(taken) == 1
