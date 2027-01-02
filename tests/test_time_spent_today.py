@@ -225,6 +225,7 @@ def test_sound_in_the_browser_in_front_counts(
         ("", "0:10:00"),
         ("Zoom|Teams", "1:10:00"),  # an app
         ('"big" call', "1:10:00"),  # a title
+        ("Zoom|C:\\\\", "1:10:00"),  # ends in a backslash, like the query's \\"
         (2048, "0:10:00"),  # older web UIs stored the text "2048" as a number
     ],
 )

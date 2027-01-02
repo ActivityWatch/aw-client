@@ -55,7 +55,11 @@ def active_time_query(
     active = period_union(active, audible);
     """
     if always_active:
-        pattern = always_active.replace('"', '\\"')
+        # A backslash at the end would escape the closing quote; an empty group changes nothing else
+        closed = (
+            always_active + "(?:)" if always_active.endswith("\\") else always_active
+        )
+        pattern = closed.replace('"', '\\"')
         for key in ("app", "title"):
             query += f"""
     always_active = filter_keyvals_regex(events, "{key}", "{pattern}");

@@ -624,7 +624,7 @@ browser_appnames = {
         "net.waterfox.waterfox",
     ],
     "opera": ["opera.exe", "Opera", "com.opera.Opera"],
-    "brave": ["brave.exe", "Brave-browser", "com.brave.Browser"],
+    "brave": ["brave.exe", "Brave-browser", "Brave Browser", "com.brave.Browser"],
     "edge": [
         "msedge.exe",  # Windows
         "Microsoft Edge",  # macOS

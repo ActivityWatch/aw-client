@@ -666,6 +666,7 @@ def test_browser_bucket_alias_duration(datastore, browser, app_name, synced):
         ("dia", "Dia"),
         ("helium", "Helium"),
         ("brave", "Brave-browser"),
+        ("brave", "Brave Browser"),
         ("brave", "brave.exe"),
     ],
 )
