@@ -207,7 +207,7 @@ def test_days_before_the_goal_are_not_sent(run):
 def test_what_beeminder_gets(run):
     url, data = run("--category", "Work")[0][0]
     assert url == "https://www.beeminder.com/api/v1/users/me/goals/goal/datapoints.json"
-    computer = hashlib.sha256(b"desk").hexdigest()[:8]
+    computer = hashlib.sha256(b"secret:desk").hexdigest()[:8]
     assert data == {
         "auth_token": "secret",
         "value": 1.75,
@@ -267,15 +267,17 @@ def test_days_around_a_clock_change(monkeypatch):
     tzset = getattr(clock, "tzset", None)
     if tzset is None:
         pytest.skip("needs tzset")
-    with monkeypatch.context() as patch:
-        patch.setenv("TZ", "Europe/Stockholm")
-        tzset()
-        now = datetime(2026, 3, 30, 12).astimezone()
-        periods = example.day_periods(now, now.date() - timedelta(days=2), time(0))
-        hours = [
-            (end - start).total_seconds() / 3600 for start, end in periods.values()
-        ]
-    tzset()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setenv("TZ", "Europe/Stockholm")
+            tzset()
+            now = datetime(2026, 3, 30, 12).astimezone()
+            periods = example.day_periods(now, now.date() - timedelta(days=2), time(0))
+            hours = [
+                (end - start).total_seconds() / 3600 for start, end in periods.values()
+            ]
+    finally:
+        tzset()  # after the context has put TZ back
     assert hours == [24, 23, 24]
 
 

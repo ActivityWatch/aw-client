@@ -29,6 +29,7 @@ a category you change later is corrected there too. (A number you edit on Beemin
 
 Use one command per goal and computer: a second one with another category or website replaces the
 numbers of the first. Two computers can send to the same goal, if it adds up the numbers of a day.
+After you change your token, set --since to that day: numbers sent with the old one are not replaced.
 
 Your day begins when it does in ActivityWatch (Settings > Start of day, normally 04:00). Set the
 deadline of the goal to an hour later, so that the last numbers of a day arrive before Beeminder
@@ -189,9 +190,10 @@ def send(
     username: str, token: str, goal: str, hostname: str, day: date, hours: float
 ) -> None:
     # Beeminder replaces the number it already has under the same requestid. With
-    # the computer in it, two computers can add to one goal; hashed, because
-    # other people may be able to see the goal.
-    computer = hashlib.sha256(hostname.encode()).hexdigest()[:8]
+    # the computer in it, two computers can add to one goal. Hashed together with
+    # the token, because other people may be able to see the goal, and could find
+    # the name from a hash of the name alone by trying likely ones.
+    computer = hashlib.sha256(f"{token}:{hostname}".encode()).hexdigest()[:8]
     response = requests.post(
         URL.format(username, goal),
         data={
