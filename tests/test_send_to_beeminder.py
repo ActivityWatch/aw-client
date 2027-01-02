@@ -42,6 +42,9 @@ def to_json(value):
 def run(monkeypatch, capsys):
     """Runs the example at noon on 8 January and returns (sent, output)."""
     datastore = Datastore(MemoryStorage, testing=True)
+    # Another computer, older than this one, whose bucket IDs contain those of this one
+    for bucket, kind in (("window", "currentwindow"), ("afk", "afkstatus")):
+        datastore.create_bucket(f"aw-watcher-{bucket}_desk2", kind, "test", "desk2")
     for bucket, kind in (
         ("aw-watcher-window_desk", "currentwindow"),
         ("aw-watcher-afk_desk", "afkstatus"),
@@ -72,12 +75,6 @@ def run(monkeypatch, capsys):
     record(at(7, 10), 60, "vim, but nobody there", status="afk")
     insert(
         "aw-watcher-window_desk", at(4, 10), 60, app="Editor", title="no afk watcher"
-    )
-
-    # Another computer, whose bucket IDs contain those of this one
-    datastore.create_bucket("aw-watcher-window_desk2", "currentwindow", "test", "desk2")
-    datastore.create_bucket(
-        "aw-watcher-web-chrome", "web.tab.current", "test", "unknown"
     )
 
     settings: dict = {"classes": CLASSES}
