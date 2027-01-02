@@ -53,7 +53,9 @@ def stub_server():
 def dead_proxy_env(tmp_path, monkeypatch):
     """A proxied environment where NO_PROXY lists localhost but not 127.0.0.1."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    monkeypatch.setattr(client_module, "SingleInstance", lambda name: object())
+    monkeypatch.setattr(
+        client_module, "SingleInstance", lambda name, lockfile: object()
+    )
     # Delete lowercase variants before setting: env vars are case-insensitive
     # on Windows, so deleting after setting would remove the uppercase one too.
     for var in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):

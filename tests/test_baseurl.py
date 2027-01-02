@@ -14,7 +14,7 @@ from aw_client.config import default_config
 def configured_client(monkeypatch, tmp_path):
     config = tomlkit.parse(default_config)
     monkeypatch.setattr(client_module, "load_config", lambda: config)
-    monkeypatch.setattr(client_module, "SingleInstance", lambda name: name)
+    monkeypatch.setattr(client_module, "SingleInstance", lambda name, lockfile: name)
     monkeypatch.setattr(client_module, "get_data_dir", lambda *args: str(tmp_path))
     monkeypatch.delenv("AW_PROFILE", raising=False)
     return config

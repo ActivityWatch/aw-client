@@ -18,7 +18,7 @@ def created():
 def client(monkeypatch, tmp_path, created):
     config = tomlkit.parse(default_config)
     monkeypatch.setattr(client_module, "load_config", lambda: config)
-    monkeypatch.setattr(client_module, "SingleInstance", lambda name: name)
+    monkeypatch.setattr(client_module, "SingleInstance", lambda name, lockfile: name)
     monkeypatch.setattr(client_module, "get_data_dir", lambda *args: str(tmp_path))
     monkeypatch.setattr(
         client_module, "load_local_server_api_key", lambda *args, **kwargs: None
