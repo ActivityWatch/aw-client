@@ -45,6 +45,7 @@ def test_https_baseurl_controls_request_auth_and_proxy(configured_client, monkey
     assert captured["headers"] == {}
     assert captured["proxies"] is None
     assert auth_destinations == [("aw.example.com", 443)]
+    client._claim_name()
     assert str(client.instance).startswith("baseurl-test-at-url-")
 
 
@@ -164,6 +165,8 @@ def test_url_lock_names_are_path_specific_and_filename_safe(configured_client):
     first = ActivityWatchClient("baseurl-test")
     configured_client["server"]["baseurl"] = "https://[::1]:8123/second"
     second = ActivityWatchClient("baseurl-test")
+    first._claim_name()
+    second._claim_name()
     assert first.instance != second.instance
     assert ":" not in str(first.instance)
     assert "/" not in str(first.instance)

@@ -129,3 +129,59 @@ def test_existing_unowned_file_can_be_acquired(tmp_path):
         acquired = _contender(tmp_path)
         assert acquired.returncode == 0, acquired.stderr
         assert "acquired and released" in acquired.stdout
+
+
+_CLIENT_CHILD = """
+import sys
+from aw_client import ActivityWatchClient
+
+client = ActivityWatchClient("same-name", host="127.0.0.1", port=1)
+print("created", flush=True)
+if sys.argv[1] == "connect":
+    client.connect()
+elif sys.argv[1] == "create_bucket":
+    client.create_bucket("b", "test", queued=True)
+elif sys.argv[1] == "heartbeat":
+    from datetime import datetime, timezone
+    from aw_core.models import Event
+    client.heartbeat("b", Event(timestamp=datetime.now(timezone.utc)), 1, queued=True)
+print("went on", flush=True)
+if sys.argv[1] == "connect":
+    sys.stdin.read()
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses XDG directories")
+def test_only_a_client_that_reports_needs_its_name_for_itself(tmp_path):
+    env = {**os.environ, "HOME": str(tmp_path), "PYTHONWARNINGS": "ignore"}
+    for name in ("CACHE", "CONFIG", "DATA"):
+        env[f"XDG_{name}_HOME"] = str(tmp_path / name.lower())
+
+    def command(action):
+        return [sys.executable, "-c", _CLIENT_CHILD, action]
+
+    watcher = subprocess.Popen(
+        command("connect"),
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert watcher.stdin and watcher.stdout
+    try:
+        assert watcher.stdout.readline() == "created\n"
+        assert watcher.stdout.readline() == "went on\n"
+        reader = subprocess.run(
+            command("read"), env=env, capture_output=True, text=True, timeout=30
+        )
+        assert (reader.returncode, reader.stdout) == (0, "created\nwent on\n")
+        for action in ("connect", "create_bucket", "heartbeat"):
+            second = subprocess.run(
+                command(action), env=env, capture_output=True, text=True, timeout=30
+            )
+            assert second.returncode != 0, action
+            assert second.stdout == "created\n", action
+            assert "Another instance is already running" in second.stderr
+    finally:
+        watcher.stdin.close()
+        watcher.wait(timeout=30)
