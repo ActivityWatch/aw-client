@@ -228,6 +228,12 @@ def canonicalEvents(
                 if isDesktopParams(params) and params.filter_afk
                 else ""
             ),
+            # Audible tabs must extend not_afk before browser statistics are clipped
+            (
+                "browser_events = filter_period_intersect(browser_events, not_afk);"
+                if isDesktopParams(params) and params.filter_afk and params.bid_browsers
+                else ""
+            ),
             # Categorize
             # An explicit [] still runs categorize, so events read as Uncategorized
             f"events = categorize(events, {classes_str});",
