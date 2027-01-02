@@ -3,7 +3,7 @@
 import importlib.util
 import re
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -238,7 +238,7 @@ def test_time_recorded_while_the_question_waits_is_kept(redact, monkeypatch):
     monkeypatch.setattr(redact, "DRYRUN", False)
 
     def answer_late(_):
-        client.events[0].duration = 600
+        client.events[0].duration = timedelta(seconds=600)
         return "yes"
 
     monkeypatch.setattr("builtins.input", answer_late)
