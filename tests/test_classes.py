@@ -14,8 +14,10 @@ from aw_client.queries import DesktopQueryParams, canonicalEvents
 START = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
 
 
+# Not named "app": pytest-flask, installed next to this in the bundle's tests,
+# takes that name for its own fixture.
 @pytest.mark.parametrize(
-    "app, title, category",
+    "program, title, category",
     [
         ("Code", "main.py - Visual Studio Code", ["Work", "Programming"]),
         ("kitty", "~", ["Work", "Programming"]),
@@ -30,11 +32,11 @@ START = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
         ("firefox", "law-abiding", ["Uncategorized"]),
     ],
 )
-def test_default_categories(app, title, category):
+def test_default_categories(program, title, category):
     """Through a real query, as the patterns are escaped on the way there."""
     datastore = Datastore(MemoryStorage, testing=True)
     for bucket_id, data in {
-        "window": {"app": app, "title": title},
+        "window": {"app": program, "title": title},
         "afk": {"status": "not-afk"},
     }.items():
         datastore.create_bucket(bucket_id, "test", "test", "desk").insert(
