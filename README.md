@@ -177,18 +177,23 @@ crosses the network unencrypted: use an `https` baseurl there.
 
 ## Desktop-query browser buckets
 
-`fullDesktopQuery` recognizes dedicated `aw-watcher-web-chromium`, `-arc`,
-`-dia` and `-helium` watcher IDs as well as the existing browser types, with
+`fullDesktopQuery` recognizes a dedicated watcher ID for each browser in
+`browser_appnames` (`aw_client/queries.py`), such as `aw-watcher-web-arc`, with
 normal hostname or `-synced-from-<host>` suffixes. Matching is exact on the
 watcher part, so a browser name in the hostname does not select that browser.
 
-Chromium, Arc, Dia, Helium and Brave can also use the generic Chrome extension
-bucket. For each fork, a dedicated bucket explicitly supplied in `bid_browsers`
-takes precedence over the Chrome bucket, regardless of list order. This is
-bucket-presence precedence, not gap filling: if the dedicated bucket has no
-events for an interval, the generic bucket is not used for that fork during
-that interval. As before, the first supplied bucket for each browser is used;
-callers must select the appropriate host's buckets.
+Chromium, Arc, Dia, Helium, Brave, Atlas, Comet, Roar and Thorium can also use
+the generic Chrome extension bucket. For the first five, a dedicated bucket
+explicitly supplied in `bid_browsers` takes precedence over the Chrome bucket,
+regardless of list order. This is bucket-presence precedence, not gap filling:
+if the dedicated bucket has no events for an interval, the generic bucket is
+not used for that fork during that interval. As before, the first supplied
+bucket for each browser is used; callers must select the appropriate host's
+buckets. Atlas, Comet, Roar and Thorium have no watcher ID of their own and
+count only through the Chrome bucket.
+
+Zen and Floorp can have a bucket of their own and older events in the Firefox
+bucket. Both are used, and time that is in both counts once.
 
 ## Persistent heartbeat queues and server destinations
 
@@ -249,7 +254,7 @@ coming is not cut off.
 
 The [`examples/`](examples/) directory contains a couple of example scripts, including:
 
- - [`time_spent_today.py`](examples/time_spent_today.py) - fetches all non-afk events and sums their duration to get the total active time for the day.
+ - [`time_spent_today.py`](examples/time_spent_today.py) - prints how long you have been active today, from the same sources as "Time active" on the Activity page.
  - [`working_hours.py`](https://github.com/ActivityWatch/aw-client/blob/master/examples/working_hours.py) - computes hours worked per day (matching a "work" category rule), and exports matching events to a JSON file (for auditing).
  - [`load_dataframe.py`](https://github.com/ActivityWatch/aw-client/blob/master/examples/load_dataframe.py) - loads events from a host using a categorizing & AFK-filtering query, put result in a pandas dataframe, and export as CSV.
  - [`merge_buckets.py`](examples/merge_buckets.py) - merges two buckets with non-intersecting events by moving all events from one into the other.

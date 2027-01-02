@@ -4,6 +4,7 @@ The generated queries are executed with aw-core's query2 engine against an
 in-memory datastore, so they are checked end to end without a running server.
 """
 
+import re
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,7 @@ from aw_query import query2
 from aw_client.queries import (
     AndroidQueryParams,
     DesktopQueryParams,
+    browserEvents,
     browsersWithBuckets,
     canonicalEvents,
     canonicalMultideviceEvents,
@@ -594,6 +596,25 @@ def test_full_desktop_repeated_query_execution(
         ("helium", "net.imput.helium"),
         ("chrome", "Google Chrome"),
         ("firefox", "Firefox"),
+        # Names that only a pattern covers, or that are not the browser's own
+        ("chrome", "google-chrome"),
+        ("chrome", "com.google.Chrome"),
+        ("chrome", "ungoogled-chromium"),
+        ("chrome", "Thorium-browser"),
+        ("firefox", "firefox-esr"),
+        ("firefox", "firefox_firefox"),
+        ("firefox", "LibreWolf"),
+        ("firefox", "zen-beta"),
+        ("zen", "zen"),
+        ("floorp", "Floorp"),
+        ("brave", "Brave Browser"),
+        ("edge", "Microsoft-edge"),
+        ("edge", "microsoft-edge-dev"),
+        ("vivaldi", "Vivaldi"),
+        ("opera", "opera"),
+        ("orion", "Orion"),
+        ("yandex", "yandex_browser"),
+        ("safari", "Safari"),
     ],
 )
 @pytest.mark.parametrize("synced", [False, True])
@@ -645,7 +666,9 @@ def test_browser_bucket_alias_duration(datastore, browser, app_name, synced):
         ("dia", "Dia"),
         ("helium", "Helium"),
         ("brave", "Brave-browser"),
+        ("brave", "Brave Browser"),
         ("brave", "brave.exe"),
+        ("brave", "brave"),
     ],
 )
 @pytest.mark.parametrize("dedicated", [False, True])
@@ -710,6 +733,67 @@ def test_browser_bucket_alias_chrome_fallback_and_precedence(
         if dedicated
         else {"https://generic.test/page": 600}
     )
+
+
+@pytest.mark.parametrize(
+    "browser,app_name",
+    [
+        ("chrome", "Archive Manager"),
+        ("chrome", "Dialog"),
+        ("chrome", "ChatGPT"),
+        ("arc", "search"),
+        ("edge", "Hedge Wars"),
+        ("zen", "zenity"),
+        ("firefox", "thunderbird-nightly"),
+        ("safari", "Safari Books"),
+    ],
+)
+def test_browser_patterns_leave_other_apps_out(browser, app_name):
+    params = DesktopQueryParams(
+        bid_window="w", bid_afk="a", bid_browsers=[f"aw-watcher-web-{browser}_desk"]
+    )
+    pattern = re.search(
+        r'filter_keyvals_regex\(events, "app", "(.*)"\)', browserEvents(params)
+    )
+    assert pattern and not re.search(pattern[1], app_name)
+
+
+def test_firefox_fork_with_its_own_bucket_is_counted_once(datastore):
+    """Before extension 0.6.1, Zen wrote to the firefox bucket: keep that time, too."""
+    _insert(
+        datastore,
+        "aw-watcher-window_desk",
+        "currentwindow",
+        "desk",
+        [(0, 30, {"app": "zen"}), (30, 40, {"app": "firefox"})],
+    )
+    _insert(
+        datastore,
+        "aw-watcher-afk_desk",
+        "afkstatus",
+        "desk",
+        [(0, 40, {"status": "not-afk"})],
+    )
+    bids = []
+    for browser, start in [("firefox", 0), ("zen", 10)]:
+        bids.append(f"aw-watcher-web-{browser}_desk")
+        url = f"https://{browser}.test/"
+        _insert(
+            datastore, bids[-1], "web.tab.current", "desk", [(start, 40, {"url": url})]
+        )
+    params = DesktopQueryParams(
+        bid_window="aw-watcher-window_desk",
+        bid_afk="aw-watcher-afk_desk",
+        bid_browsers=bids,
+        classes=CLASSES,
+    )
+    result = query2.query(
+        "test", fullDesktopQuery(params), _t(-60), _t(24 * 60), datastore
+    )
+    assert {
+        e["data"]["url"]: e["duration"].total_seconds() / 60
+        for e in result["browser"]["urls"]
+    } == {"https://zen.test/": 20, "https://firefox.test/": 20}
 
 
 @pytest.mark.parametrize(

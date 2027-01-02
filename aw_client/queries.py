@@ -15,6 +15,7 @@ from typing import (
     List,
     Optional,
     Sequence,
+    Set,
     Tuple,
     Union,
 )
@@ -510,16 +511,76 @@ def browserEvents(params: DesktopQueryParams) -> str:
             for fork in ("chromium", "arc", "dia", "helium", "brave"):
                 if fork not in dedicated:
                     appnames.extend(browser_appnames[fork])
-        browser_appnames_str = json.dumps(appnames)
+        # One filter for names and pattern: events found by both would count twice
+        # on aw-server v0.13. Query strings keep backslashes as they are, so undo
+        # json's escaping.
+        pattern_str = json.dumps(
+            _appname_regex(browserName, appnames, dedicated), ensure_ascii=False
+        ).replace("\\\\", "\\")
+        # The firefox bucket can hold the same time as a fork's own bucket, and
+        # alone has what the fork recorded before extension 0.6.1 knew its name.
+        merge = (
+            "union_no_overlap"
+            if browserName == "firefox" and dedicated.intersection(_FIREFOX_FORKS)
+            else "concat"
+        )
         code += f"""
           events_{browserName} = flood(query_bucket("{bucketId}"));
-          window_{browserName} = filter_keyvals(events, "app", {browser_appnames_str});
+          window_{browserName} = filter_keyvals_regex(events, "app", {pattern_str});
           events_{browserName} = filter_period_intersect(events_{browserName}, window_{browserName});
           events_{browserName} = split_url_events(events_{browserName});
-          browser_events = concat(browser_events, events_{browserName});
+          browser_events = {merge}(browser_events, events_{browserName});
           browser_events = sort_by_timestamp(browser_events);
         """
     return code
+
+
+# Patterns for the app names, as in aw-webui (browser_appname_regex in src/queries.ts).
+# The same browser has another name on each system: "brave.exe", "Brave-browser",
+# "Brave Browser". browser_appnames below has the names that no pattern covers.
+_ZEN_REGEX = r"^zen([- ](browser|beta|twilight))?(\.exe)?$"
+_FIREFOX_FORKS = ("zen", "floorp")
+_BROWSER_REGEX = {
+    "chromium": r"^(chromium|ungoogled[-_ ]?chromium)",
+    "arc": r"^arc(\.exe)?$",
+    "dia": r"^dia(\.exe)?$",
+    "helium": r"helium",
+    "zen": _ZEN_REGEX,
+    "floorp": r"floorp",
+    "firefox": (
+        r"(firefox|librewolf|waterfox|^nightly(\.exe)?$|^floorp(\.exe)?$"
+        rf"|^one\.ablaze\.floorp$|{_ZEN_REGEX}|^app\.zen_browser\.zen$)"
+    ),
+    "opera": r"opera",
+    "brave": r"brave",
+    "edge": r"^(microsoft[-_ ]?edge|msedge)",
+    "vivaldi": r"vivaldi",
+    "orion": r"orion",
+    "yandex": r"yandex",
+    "safari": r"^safari(浏览器)?$",
+}
+# Browsers in which the extension says "chrome", unless they have a bucket of their own
+_CHROME_FORK_REGEX = {
+    "chromium": r"(ungoogled[-_ ]?)?chromium",
+    "arc": r"arc(\.exe)?$",
+    "atlas": r"chatgpt[-_ ]?atlas(\.exe)?$",
+    "brave": r"brave",
+    "comet": r"comet(\.exe)?$",
+    "dia": r"dia(\.exe)?$",
+    "helium": r"helium(\.exe)?$",
+    "roar": r"roar(\.exe)?$",
+    "thorium": r"thorium([-_ ]browser)?(\.exe)?$",
+}
+
+
+def _appname_regex(browser: str, appnames: List[str], dedicated: Set[str]) -> str:
+    if browser == "chrome":
+        forks = [p for fork, p in _CHROME_FORK_REGEX.items() if fork not in dedicated]
+        pattern = f"^({'|'.join([r'(google[-_ ]?)?chrome', *forks])})"
+    else:
+        pattern = _BROWSER_REGEX[browser]
+    names = "|".join(name.replace(".", r"\.") for name in appnames)
+    return f"(?i){pattern}|^({names})$"
 
 
 browser_appnames = {
@@ -532,16 +593,23 @@ browser_appnames = {
         # Pre-releases
         "Google-chrome-beta",
         "Google-chrome-unstable",
+        # Flatpak
+        "com.google.Chrome",
+        "com.google.ChromeDev",
     ],
     "chromium": [
         "Chromium",
         "Chromium-browser",
         "Chromium-browser-chromium",
         "chromium.exe",
+        "org.chromium.Chromium",
     ],
     "arc": ["Arc", "Arc.exe", "arc", "arc.exe"],
-    "dia": ["Dia", "Dia.exe", "dia", "dia.exe"],
+    "dia": ["Dia", "Dia.exe", "dia", "dia.exe", "company.thebrowser.dia"],
     "helium": ["Helium", "helium", "helium.exe", "net.imput.helium"],
+    # Before firefox, which also matches them: see browserEvents
+    "zen": ["app.zen_browser.zen"],
+    "floorp": ["one.ablaze.floorp"],
     "firefox": [
         "Firefox",
         "Firefox.exe",
@@ -553,14 +621,26 @@ browser_appnames = {
         "Firefox Beta",
         "Nightly",
         "org.mozilla.firefox",
+        "io.gitlab.librewolf-community",
+        "net.waterfox.waterfox",
     ],
-    "opera": ["opera.exe", "Opera"],
-    "brave": ["brave.exe", "Brave-browser"],
+    "opera": ["opera.exe", "Opera", "com.opera.Opera"],
+    "brave": ["brave.exe", "Brave-browser", "Brave Browser", "com.brave.Browser"],
     "edge": [
         "msedge.exe",  # Windows
         "Microsoft Edge",  # macOS
+        "com.microsoft.Edge",  # Flatpak
+        "com.microsoft.EdgeDev",
     ],
-    "vivaldi": ["Vivaldi-stable", "Vivaldi-snapshot", "vivaldi.exe"],
+    "vivaldi": [
+        "Vivaldi-stable",
+        "Vivaldi-snapshot",
+        "vivaldi.exe",
+        "com.vivaldi.Vivaldi",
+    ],
+    "orion": ["Orion"],
+    "yandex": ["ru.yandex.Browser"],
+    "safari": ["com.apple.Safari"],
 }
 
 default_limit = 100
