@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from aw_client import singleinstance
+from aw_client import ActivityWatchClient, singleinstance
 
 
 def test_windows_fresh_name_acquires_descriptor(tmp_path, monkeypatch):
@@ -185,3 +185,19 @@ def test_only_a_client_that_reports_needs_its_name_for_itself(tmp_path):
     finally:
         watcher.stdin.close()
         watcher.wait(timeout=30)
+
+
+def test_the_lock_stays_in_the_profile_the_client_was_created_in(tmp_path, monkeypatch):
+    profile = ["default"]
+
+    def cache_dir(name):
+        path = tmp_path / profile[0] / name
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+
+    monkeypatch.setattr(singleinstance, "get_cache_dir", cache_dir)
+    client = ActivityWatchClient("profile-test", testing=True)
+    profile[0] = "research"
+    client._claim_name()
+    assert client.instance is not None
+    assert client.instance.lockfile.startswith(str(tmp_path / "default"))

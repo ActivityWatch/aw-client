@@ -24,7 +24,9 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(
         client_module, "load_config", lambda: tomlkit.parse(default_config)
     )
-    monkeypatch.setattr(client_module, "SingleInstance", lambda name: object())
+    monkeypatch.setattr(
+        client_module, "SingleInstance", lambda name, lockfile: object()
+    )
     monkeypatch.setattr(RequestQueue, "_try_connect", lambda self: False)
     c = ActivityWatchClient("disconnect-tail-test", profile="default")
     c.connect()

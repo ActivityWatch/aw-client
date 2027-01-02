@@ -53,7 +53,7 @@ from .profile import (
     profile_suffix,
     resolve_profile,
 )
-from .singleinstance import SingleInstance
+from .singleinstance import SingleInstance, get_lockfile
 
 # Per-bucket cap on heartbeats held in memory while queue writes fail (e.g. disk full)
 _MAX_UNQUEUED_HEARTBEATS = 1000
@@ -397,7 +397,9 @@ class ActivityWatchClient:
             url_id = hashlib.sha256(self.server_address.encode()).hexdigest()
             instance_name = f"{self.client_name}-at-url-{url_id}"
         # Claimed by the first call that reports something, see _claim_name.
+        # The path is fixed here: another client may switch the profile before that.
         self._instance_name = instance_name
+        self._lockfile = get_lockfile(instance_name)
         self.instance: Optional[SingleInstance] = None
 
         self.commit_interval = client_config["commit_interval"]
@@ -424,7 +426,7 @@ class ActivityWatchClient:
         a script may run twice at the same time.
         """
         if self.instance is None:
-            self.instance = SingleInstance(self._instance_name)
+            self.instance = SingleInstance(self._instance_name, self._lockfile)
 
     #
     #   Get/Post base requests

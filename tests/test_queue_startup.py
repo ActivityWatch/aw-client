@@ -74,7 +74,7 @@ def test_data_dir_creation_race_is_tolerated(tmp_path, monkeypatch):
 def test_client_startup_tolerates_directory_race(
     tmp_path, monkeypatch, racing_dir, watcher
 ):
-    """Exercise the full startup with released aw-core's real dir helpers."""
+    """Exercise the full constructor with released aw-core's real dir helpers."""
     import aw_core.dirs
 
     for kind in ("config", "cache", "data"):
@@ -100,7 +100,6 @@ def test_client_startup_tolerates_directory_race(
     monkeypatch.setattr(aw_core.dirs.os, "makedirs", lose_creation_race)
 
     client = ActivityWatchClient(watcher)
-    client._claim_name()
 
     assert raced == [str(target)]
     assert target.is_dir()
