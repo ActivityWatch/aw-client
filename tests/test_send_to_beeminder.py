@@ -122,6 +122,8 @@ def run(monkeypatch, capsys):
         assert "secret" not in out
         return sent, out
 
+    run.datastore = datastore  # type: ignore[attr-defined]
+    run.insert = insert  # type: ignore[attr-defined]
     return run
 
 
@@ -145,9 +147,45 @@ def test_start_of_day_from_the_settings(run):
     assert values(sent) == {"20260105": 1.5, "20260106": 0.25, "20260107": 0}
 
 
-@pytest.mark.parametrize("site", ["example.org", "https://www.Example.org/a"])
+@pytest.mark.parametrize(
+    "site",
+    [
+        "example.org",
+        "https://www.Example.org/a",
+        "https://example.org?ref=x",
+        "example.org#top",
+        "example.org:443/?next=https://other.org",
+    ],
+)
 def test_site_includes_subdomains(run, site):
     assert values(run("--site", site)[0])["20260106"] == 1
+
+
+def test_an_older_bucket_fills_in_for_another_browser(run):
+    run.datastore.delete_bucket("aw-watcher-window_desk2")
+    chrome = "aw-watcher-web-chrome"
+    run.datastore.create_bucket(chrome, "web.tab.current", "test", "unknown")
+    tab = {"url": "https://example.org/", "title": "d", "audible": False}
+    for bucket, data in (
+        ("aw-watcher-afk_desk", {"status": "not-afk"}),
+        ("aw-watcher-window_desk", {"app": "Google Chrome", "title": "d"}),
+        (chrome, tab),
+    ):
+        run.insert(bucket, at(6, 14), 30, **data)
+    assert values(run("--site", "example.org")[0])["20260106"] == 1.5
+
+
+def test_a_later_run_replaces_the_numbers_of_the_first(run):
+    saved = {}
+    for classes in (CLASSES, CLASSES[:1]):
+        for _, data in run("--category", "Work", classes=classes)[0]:
+            saved[data["requestid"]] = (data["daystamp"], data["value"])
+    # Without the category for vim, only the half hour of mail is left
+    assert sorted(saved.values()) == [
+        ("20260105", 0.5),
+        ("20260106", 0),
+        ("20260107", 0),
+    ]
 
 
 def test_site_without_any_time_is_mentioned(run):
@@ -225,17 +263,19 @@ def test_empty_name(run, args):
         run(*args)
 
 
-@pytest.mark.skipif(not hasattr(clock, "tzset"), reason="needs tzset")
 def test_days_around_a_clock_change(monkeypatch):
+    tzset = getattr(clock, "tzset", None)
+    if tzset is None:
+        pytest.skip("needs tzset")
     with monkeypatch.context() as patch:
         patch.setenv("TZ", "Europe/Stockholm")
-        clock.tzset()
+        tzset()
         now = datetime(2026, 3, 30, 12).astimezone()
         periods = example.day_periods(now, now.date() - timedelta(days=2), time(0))
         hours = [
             (end - start).total_seconds() / 3600 for start, end in periods.values()
         ]
-    clock.tzset()
+    tzset()
     assert hours == [24, 23, 24]
 
 

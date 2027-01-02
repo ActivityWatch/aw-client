@@ -47,6 +47,7 @@ import socket
 import sys
 from datetime import date, datetime, time, timedelta
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 import requests
 from aw_client import ActivityWatchClient
@@ -111,7 +112,7 @@ def hours_per_day(
         )
     # Older browser extensions didn't know the computer's name. With a second
     # computer on this server, their data could be from there.
-    browsers = find_browser_buckets(buckets, args.hostname) or find_browser_buckets(
+    browsers = find_browser_buckets(
         buckets, args.hostname, include_legacy=computers == [args.hostname]
     )
     if args.site and not browsers:
@@ -213,7 +214,9 @@ def send(
 
 def site_name(text: str) -> str:
     """Also takes an address copied from the browser."""
-    name = re.sub(r"^(https?://)?(www\.)?|[:/].*$", "", text.strip().lower())
+    text = text.strip().lower()
+    host = urlsplit(text if re.match(r"\w+://", text) else f"//{text}").hostname
+    name = re.sub(r"^www\.", "", host or "")
     if not name:
         raise argparse.ArgumentTypeError("the website is empty")
     return name
