@@ -6,11 +6,10 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict
 
-import aw_client
 import pytest
 import requests
 import tomlkit
-from aw_client import cli
+from aw_client import ActivityWatchClient, cli
 from aw_client import client as client_module
 from aw_client.config import default_config
 from click.testing import CliRunner
@@ -123,7 +122,7 @@ def test_failed_lookup_keeps_the_servers_reason(server):
     # never reaches the lookup with a query the server refused.
     port, answer = server
     answer["buckets"] = (500, "")
-    client = aw_client.ActivityWatchClient(host="127.0.0.1", port=port)
+    client = ActivityWatchClient(host="127.0.0.1", port=port)
     with pytest.raises(requests.HTTPError) as refused:
         cli._query_host(client, "lptop", "RETURN = nope(1);", [(NOW, NOW)])
     assert refused.value.response.status_code == 400
