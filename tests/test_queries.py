@@ -20,6 +20,7 @@ from aw_client.queries import (
     AndroidQueryParams,
     DesktopQueryParams,
     browserEvents,
+    browsersWithAllBuckets,
     browsersWithBuckets,
     canonicalEvents,
     canonicalMultideviceEvents,
@@ -493,14 +494,11 @@ def test_browser_bucket_not_matched_by_hostname():
         "aw-watcher-web-firefox-synced-from-chrome-box",
     ]
     assert dict(browsersWithBuckets(buckets)) == {
-        "firefox": [
-            "aw-watcher-web-firefox_chrome-box",
-            "aw-watcher-web-firefox-synced-from-chrome-box",
-        ],
-        "chrome": ["aw-watcher-web-chrome_chrome-box"],
+        "firefox": "aw-watcher-web-firefox_chrome-box",
+        "chrome": "aw-watcher-web-chrome_chrome-box",
     }
     assert dict(browsersWithBuckets(buckets[2:])) == {
-        "firefox": ["aw-watcher-web-firefox-synced-from-chrome-box"]
+        "firefox": "aw-watcher-web-firefox-synced-from-chrome-box"
     }
 
 
@@ -893,6 +891,14 @@ def test_typed_in_browser_name_leaves_other_apps_out(datastore, app, name):
     assert _browser_minutes(datastore, app, web) == {}
 
 
+def test_all_buckets_of_a_browser_in_the_given_order():
+    a, b = "aw-watcher-web-firefox_desk", "aw-watcher-web-firefox-synced-from-desk"
+    c = "aw-watcher-web-chrome_desk"
+    assert dict(browsersWithAllBuckets([b, c, a])) == {"firefox": [b, a], "chrome": [c]}
+    # Other programs put this ID into a query, so it stays a single one
+    assert dict(browsersWithBuckets([b, c, a])) == {"firefox": b, "chrome": c}
+
+
 def test_custom_browsers_are_those_without_a_known_name():
     bids = [
         "aw-watcher-web-waterfox_desk",
@@ -916,20 +922,20 @@ def test_browser_bucket_alias_rejects_partial_watcher_names(watcher):
 
 def test_browser_bucket_alias_hostname_not_a_browser():
     assert browsersWithBuckets(["aw-watcher-web-firefox_chromium-arc-dia-helium"]) == [
-        ("firefox", ["aw-watcher-web-firefox_chromium-arc-dia-helium"])
+        ("firefox", "aw-watcher-web-firefox_chromium-arc-dia-helium")
     ]
     assert browsersWithBuckets(
         ["aw-watcher-web-firefox-synced-from-chromium-arc-dia-helium"]
-    ) == [("firefox", ["aw-watcher-web-firefox-synced-from-chromium-arc-dia-helium"])]
+    ) == [("firefox", "aw-watcher-web-firefox-synced-from-chromium-arc-dia-helium")]
 
 
 @pytest.mark.parametrize("browser", ["chromium", "arc", "dia", "helium"])
 def test_browser_bucket_alias_exact_mapping(browser):
     bid = f"aw-watcher-web-{browser}_desk"
     synced = f"aw-watcher-web-{browser}-synced-from-desk"
-    assert browsersWithBuckets([bid]) == [(browser, [bid])]
-    assert browsersWithBuckets([synced, bid]) == [(browser, [synced, bid])]
-    assert browsersWithBuckets([bid, synced]) == [(browser, [bid, synced])]
+    assert browsersWithBuckets([bid]) == [(browser, bid)]
+    assert browsersWithBuckets([synced, bid]) == [(browser, synced)]
+    assert browsersWithBuckets([bid, synced]) == [(browser, bid)]
 
 
 def test_browser_bucket_alias_cross_fork_precedence(datastore):

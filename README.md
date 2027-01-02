@@ -88,8 +88,8 @@ Browser buckets are scoped to `HOSTNAME`. Buckets that report no hostname (or
 `unknown`) cannot be attributed to a machine, so they are excluded by default — on a
 server collecting from several machines they may belong to a different host. A synced
 bucket (its name ends in `-synced-from-HOST`) counts for the machine it comes from. If you
-run a single-machine server and want those legacy buckets counted, opt in (only for
-browsers that have no bucket of `HOSTNAME`'s own):
+run a single-machine server and want those legacy buckets counted, opt in. They
+count only for time in which `HOSTNAME`'s own bucket of that browser has nothing:
 
 ```bash
 aw-client summary HOSTNAME --start 2026-08-17 --stop 2026-08-18 --include-legacy-buckets

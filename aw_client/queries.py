@@ -497,7 +497,15 @@ def _buckets_by_browser(browserbuckets: List[str]) -> Dict[str, List[str]]:
     return by_browser
 
 
-def browsersWithBuckets(browserbuckets: List[str]) -> List[Tuple[str, List[str]]]:
+def browsersWithBuckets(browserbuckets: List[str]) -> List[Tuple[str, str]]:
+    """Returns a list of (browserName, bucketId) pairs, with the first bucket of each browser"""
+    return [
+        (browserName, bucketIds[0])
+        for browserName, bucketIds in browsersWithAllBuckets(browserbuckets)
+    ]
+
+
+def browsersWithAllBuckets(browserbuckets: List[str]) -> List[Tuple[str, List[str]]]:
     """Returns a list of (browserName, bucketIds) pairs for found browser buckets"""
     by_browser = _buckets_by_browser(browserbuckets)
     return [
@@ -508,7 +516,7 @@ def browsersWithBuckets(browserbuckets: List[str]) -> List[Tuple[str, List[str]]
 
 
 def customBrowsersWithBuckets(browserbuckets: List[str]) -> List[Tuple[str, List[str]]]:
-    """The same for browsers not in browser_appnames, whose name was typed into the extension's settings"""
+    """Like browsersWithAllBuckets, for browsers not in browser_appnames, whose name was typed into the extension's settings"""
     # "unknown" is what the extension calls a browser it can't detect, and
     # aw-watcher-window an app it can't detect, so it identifies nothing.
     return [
@@ -541,7 +549,7 @@ def browserEvents(params: DesktopQueryParams) -> str:
     """Returns a list of active browser events (where the browser was the active window) from all browser buckets"""
     code = "browser_events = [];"
 
-    browsers = browsersWithBuckets(params.bid_browsers)
+    browsers = browsersWithAllBuckets(params.bid_browsers)
     dedicated = {browser for browser, _ in browsers}
     for browserName, bucketIds in browsers:
         appnames = list(browser_appnames[browserName])

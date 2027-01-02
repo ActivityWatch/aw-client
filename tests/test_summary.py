@@ -195,7 +195,7 @@ def test_legacy_bucket_comes_after_the_hosts_own():
     }
     found = find_browser_buckets(buckets, "laptop", include_legacy=True)
 
-    assert dict(queries.browsersWithBuckets(found)) == {
+    assert dict(queries.browsersWithAllBuckets(found)) == {
         "firefox": ["aw-watcher-web-firefox_laptop", "aw-watcher-web-firefox"],
         "chrome": ["aw-watcher-web-chrome"],
     }
