@@ -22,47 +22,63 @@ logger = logging.getLogger(__name__)
 CategoryId = List[str]
 CategorySpec = Dict[str, Any]
 
+# The rules of `defaultCategories` in aw-webui (src/util/classes.ts), in the same
+# order. Change them there first, then here: with other rules, a computer whose
+# categories were never edited gets other hours here than on the Activity page.
+# Categories without a rule (Media, Comms) are left out, they never match an event.
 default_classes: List[Tuple[CategoryId, CategorySpec]] = [
-    (["Work"], {"type": "regex", "regex": "Google Docs|libreoffice|ReText"}),
+    (
+        ["Work"],
+        {
+            "type": "regex",
+            "regex": r"Google Docs|Google Sheets|libreoffice|ReText|TextEdit|^Pages$|Obsidian|Microsoft Word|WINWORD|Microsoft Excel|EXCEL\.EXE|PowerPoint|POWERPNT|Adobe Acrobat|^Acrobat( Reader|\.exe)?$|AcroRd|Zotero|^Notion(\.exe)?$",
+        },
+    ),
     (
         ["Work", "Programming"],
         {
             "type": "regex",
-            "regex": "GitHub|Stack Overflow|BitBucket|Gitlab|vim|Spyder|kate|Ghidra|Scite",
+            "regex": r"GitHub|Stack Overflow|BitBucket|Gitlab|vim(rc|diff|tutor)?\b|Spyder|^kate$|Ghidra|Scite|iTerm|Visual Studio Code|^(Windows)?Terminal(\.exe)?$|^kitty$|Alacritty|alacritty|WezTerm|wezterm|JetBrains|jetbrains|PyCharm|pycharm|IntelliJ|^idea(64)?\.exe$|WebStorm|webstorm|DBeaver|dbeaver|^[Pp]ostman(\.exe)?$",
         },
     ),
     (
         ["Work", "Programming", "ActivityWatch"],
-        {"type": "regex", "regex": "ActivityWatch|aw-", "ignore_case": True},
+        {"type": "regex", "regex": r"ActivityWatch|\baw-", "ignore_case": True},
     ),
-    (["Work", "Image"], {"type": "regex", "regex": "Gimp|Inkscape"}),
+    (
+        ["Work", "Image"],
+        {
+            "type": "regex",
+            "regex": r"GIMP|Inkscape|^Figma(\.exe)?$|– Figma|^(Adobe )?(Photoshop|Illustrator)( \d+|\.exe)?$",
+        },
+    ),
     (["Work", "Video"], {"type": "regex", "regex": "Kdenlive"}),
     (["Work", "Audio"], {"type": "regex", "regex": "Audacity"}),
     (["Work", "3D"], {"type": "regex", "regex": "Blender"}),
     (["Media", "Games"], {"type": "regex", "regex": "Minecraft|RimWorld"}),
-    (["Media", "Video"], {"type": "regex", "regex": "YouTube|Plex|VLC"}),
+    (["Media", "Video"], {"type": "regex", "regex": "YouTube|Plex|VLC|Netflix"}),
     (
         ["Media", "Social Media"],
         {
             "type": "regex",
-            "regex": "reddit|Facebook|Twitter|Instagram|devRant",
+            "regex": "reddit|Facebook|Twitter|Instagram|devRant|LinkedIn|Hacker News",
             "ignore_case": True,
         },
     ),
     (
         ["Media", "Music"],
-        {"type": "regex", "regex": "Spotify|Deezer", "ignore_case": True},
+        {"type": "regex", "regex": "Spotify|Deezer|Amazon Music", "ignore_case": True},
     ),
     (
         ["Comms", "IM"],
         {
             "type": "regex",
-            "regex": "Messenger|Telegram|Signal|WhatsApp|Rambox|Slack|Riot|Element|Discord|Nheko|NeoChat",
+            "regex": r"Messenger|Telegram|Signal|WhatsApp|Rambox|Slack|Riot|Element|Discord|Nheko|NeoChat|Mattermost|^Texts$|^(Zoom|zoom\.us|Zoom\.exe|zoom)$|Zoom Workplace|Microsoft Teams",
         },
     ),
     (
         ["Comms", "Email"],
-        {"type": "regex", "regex": "Gmail|Thunderbird|mutt|alpine"},
+        {"type": "regex", "regex": "Gmail|Thunderbird|mutt|alpine|Superhuman"},
     ),
 ]
 
