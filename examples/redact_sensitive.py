@@ -137,10 +137,12 @@ def _redact_bucket(
     sensitive_ids = _find_sensitive(events, pattern, fields)
     print(f"Found {len(sensitive_ids)} sensitive events")
 
+    names = {name for e in events for name in e.data}
+    missing = [field for field in fields or [] if field not in names]
+    if names and missing:
+        print(f"No {' or '.join(missing)} here, only: {', '.join(sorted(names))}")
+
     if not sensitive_ids:
-        names = {name for e in events for name in e.data}
-        if fields and names and not names.intersection(fields):
-            print(f"No {' or '.join(fields)} here, only: {', '.join(sorted(names))}")
         return
 
     yes_redact = input(
@@ -182,10 +184,23 @@ def _replace_event(bucket_id: str, original: Event, redacted: Event) -> None:
         raise
 
 
+def _is_sensitive(
+    name: str, value: object, pattern: Union[str, Pattern], fields: Optional[List[str]]
+) -> bool:
+    """Whether this part of an event is to be replaced, and isn't yet."""
+    if not isinstance(value, str) or value == REDACTED:
+        return False
+    if fields and name not in fields:
+        return False
+    if isinstance(pattern, str):
+        return pattern in value.lower()
+    return pattern.search(value) is not None
+
+
 def _check_event(
     e: Event, pattern: Union[str, Pattern], fields: Optional[List[str]] = None
 ) -> bool:
-    return _redact_event(e, pattern, fields).data != e.data
+    return any(_is_sensitive(k, v, pattern, fields) for k, v in e.data.items())
 
 
 def _redact_event(
@@ -193,15 +208,8 @@ def _redact_event(
 ) -> Event:
     e = deepcopy(e)
     for k, v in e.data.items():
-        if fields and k not in fields:
-            continue
-        if isinstance(v, str):
-            if isinstance(pattern, str):
-                if pattern in v.lower():
-                    e.data[k] = REDACTED
-            else:
-                if pattern.search(v):
-                    e.data[k] = REDACTED
+        if _is_sensitive(k, v, pattern, fields):
+            e.data[k] = REDACTED
     return e
 
 

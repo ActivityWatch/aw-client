@@ -256,3 +256,16 @@ def test_mistyped_field_is_named(redact, monkeypatch, capsys):
 
     assert client.writes == []
     assert "No Title here, only: title, url" in capsys.readouterr().out
+
+
+def test_one_mistyped_field_is_named_before_the_question(redact, monkeypatch, capsys):
+    """The titles were removed, and nothing said that the addresses were not."""
+    client = LocalClient()
+    monkeypatch.setattr(redact, "aw", client, raising=False)
+
+    def answer(_):
+        assert "No Url here, only: title, url" in capsys.readouterr().out
+        return "n"
+
+    monkeypatch.setattr("builtins.input", answer)
+    redact._redact_bucket("test", "secret", ["title", "Url"])
