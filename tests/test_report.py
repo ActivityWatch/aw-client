@@ -57,6 +57,12 @@ def test_report_total_uses_uncapped_active_duration(count, limit, monkeypatch, c
     class Client:
         calls = 0
 
+        def get_buckets(self):
+            return datastore.buckets()
+
+        def get_setting(self, key):
+            return None
+
         def query(self, query, periods, **kwargs):
             self.calls += 1
             assert periods == [(start, stop)]

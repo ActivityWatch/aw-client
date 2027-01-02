@@ -17,6 +17,7 @@ import aw_client
 
 from . import queries
 from .classes import get_classes
+from .queries import _bucket_hostname
 from .summary import build_summary, find_browser_buckets, format_summary
 
 now = datetime.now(timezone.utc)
@@ -208,6 +209,36 @@ def query(
             )
 
 
+def _audible_browser_buckets(
+    client: aw_client.ActivityWatchClient, hostname: str
+) -> List[str]:
+    """Browser buckets whose sound counts as activity, as on the Activity page.
+
+    Older browser extensions didn't know the computer's name. Their buckets are
+    used only when this is the one computer on the server and has no other
+    browser bucket; else the sound could come from another computer.
+    """
+    buckets = client.get_buckets()
+    computers = {_bucket_hostname(bid, bucket) for bid, bucket in buckets.items()}
+    computers.discard(None)
+    return find_browser_buckets(buckets, hostname) or find_browser_buckets(
+        buckets, hostname, include_legacy=computers == {hostname}
+    )
+
+
+def _always_active_pattern(client: aw_client.ActivityWatchClient) -> Optional[str]:
+    """Apps and titles that always count as activity, from the web UI's settings."""
+    try:
+        pattern = client.get_setting("always_active_pattern")
+    except Exception:
+        logger.warning("Failed to get the always active pattern, continuing without it")
+        return None
+    if pattern is None or isinstance(pattern, str):
+        return pattern
+    # Older versions of the web UI stored a pattern like `2048` as a number.
+    return json.dumps(pattern)
+
+
 @main.command(help="Generate an activity report")
 @click.argument("hostname")
 @click.option("--name", help="Query name (required with --cache)")
@@ -234,15 +265,14 @@ def report(
     if not stop.tzinfo:
         stop = stop.astimezone()
 
-    bid_browsers: List[str] = []
-
     classes = get_classes(obj.client)
     params = queries.DesktopQueryParams(
-        bid_browsers=bid_browsers,
+        bid_browsers=_audible_browser_buckets(obj.client, hostname),
         classes=classes,
         filter_classes=[],
         filter_afk=True,
         include_audible=True,
+        always_active_pattern=_always_active_pattern(obj.client),
         bid_window=bid_window,
         bid_afk=bid_afk,
     )
@@ -328,6 +358,12 @@ def canonical(
         queries.DesktopQueryParams(
             bid_window=bid_window,
             bid_afk=bid_afk,
+            always_active_pattern=_always_active_pattern(obj.client),
+            # Unlike fullDesktopQuery, canonicalEvents doesn't escape IDs itself.
+            bid_browsers=[
+                queries.escape_doublequote(bucket)
+                for bucket in _audible_browser_buckets(obj.client, hostname)
+            ],
             classes=classes,
         )
     )
@@ -458,6 +494,7 @@ def summary(
         bid_window=f"aw-watcher-window_{hostname}",
         bid_afk=f"aw-watcher-afk_{hostname}",
         bid_browsers=browser_buckets,
+        always_active_pattern=_always_active_pattern(obj.client),
         classes=get_classes(obj.client),
     )
     query = queries.privacySummary(params, limit=limit)

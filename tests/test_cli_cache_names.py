@@ -37,6 +37,12 @@ def transport(monkeypatch, command):
         def __init__(self, *args, **kwargs):
             pass
 
+        def get_buckets(self):
+            return {}
+
+        def get_setting(self, key):
+            return None
+
         def _post(self, endpoint, data, params=None):
             calls.append((endpoint, data, params))
             response = requests.Response()
