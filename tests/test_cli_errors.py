@@ -1,17 +1,21 @@
 """What the command line says when something is wrong: one line, no traceback."""
 
 import json
+from datetime import datetime, timezone
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict
 
+import aw_client
 import pytest
+import requests
 import tomlkit
 from aw_client import cli
 from aw_client import client as client_module
 from aw_client.config import default_config
 from click.testing import CliRunner
 
+NOW = datetime(2027, 1, 1, tzinfo=timezone.utc)
 BUCKETS: Dict[str, dict] = {"aw-watcher-window_laptop": {}, "aw-watcher-afk_laptop": {}}
 
 
@@ -115,9 +119,14 @@ def test_known_computer_keeps_the_servers_reason(server, command):
 
 
 def test_failed_lookup_keeps_the_servers_reason(server):
+    # Call the helper itself: a command that lists the buckets first (`report`)
+    # never reaches the lookup with a query the server refused.
     port, answer = server
     answer["buckets"] = (500, "")
-    assert "No such function: nope (HTTP 400)" in run(port, "report", "lptop").output
+    client = aw_client.ActivityWatchClient(host="127.0.0.1", port=port)
+    with pytest.raises(requests.HTTPError) as refused:
+        cli._query_host(client, "lptop", "RETURN = nope(1);", [(NOW, NOW)])
+    assert refused.value.response.status_code == 400
 
 
 @pytest.mark.parametrize("zone", ["Nowhere/X", "Europe", "../x"])
