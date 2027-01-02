@@ -1,9 +1,10 @@
 """
 Prints how long you have been active at this computer today, since midnight.
 
-Counts the same as "Time active" on the Activity page: the time you used the keyboard or mouse, the time
+Counts what "Time active" on the Activity page counts: the time you used the keyboard or mouse, the time
 the browser in front played sound (a video or a call, needs the browser extension), and the apps that
-you set as always active. (A day on that page starts at 04:00, unless you changed it in the settings.)
+you set as always active. The two can differ: this also counts active time for which no window was
+recorded, and a day on that page starts at 04:00, unless you changed it in the settings.
 
 aw-client 0.5.15 doesn't know all browsers by name, for example Brave on macOS and Edge on Linux. With
 the newest one their sound counts, too:

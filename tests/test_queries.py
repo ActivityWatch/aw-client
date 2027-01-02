@@ -744,6 +744,7 @@ def test_browser_bucket_alias_chrome_fallback_and_precedence(
         ("arc", "search"),
         ("edge", "Hedge Wars"),
         ("zen", "zenity"),
+        ("firefox", "thunderbird-nightly"),
         ("safari", "Safari Books"),
     ],
 )

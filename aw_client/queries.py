@@ -548,7 +548,7 @@ _BROWSER_REGEX = {
     "zen": _ZEN_REGEX,
     "floorp": r"floorp",
     "firefox": (
-        r"(firefox|librewolf|waterfox|nightly|^floorp(\.exe)?$"
+        r"(firefox|librewolf|waterfox|^nightly(\.exe)?$|^floorp(\.exe)?$"
         rf"|^one\.ablaze\.floorp$|{_ZEN_REGEX}|^app\.zen_browser\.zen$)"
     ),
     "opera": r"opera",
