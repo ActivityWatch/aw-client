@@ -79,11 +79,11 @@ def test_commands_resolve_categories_on_selected_client(
     elif setting == []:
         # An explicitly saved empty tree means "no categories", not defaults.
         assert "CustomWork" not in query
-        assert "Google Docs|libreoffice|ReText" not in query
+        assert "libreoffice|ReText" not in query
         assert "categorize(events, [])" in query
     else:
         assert "CustomWork" not in query
-        assert "Google Docs|libreoffice|ReText" in query
+        assert "libreoffice|ReText" in query
     assert "aw-watcher-window_fixture-host" in query
     assert "aw-watcher-afk_fixture-host" in query
     assert selected.query.call_args.kwargs == {"cache": None, "name": None}
