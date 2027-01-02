@@ -183,13 +183,14 @@ normal hostname or `-synced-from-<host>` suffixes. Matching is exact on the
 watcher part, so a browser name in the hostname does not select that browser.
 
 Chromium, Arc, Dia, Helium, Brave, Atlas, Comet, Roar and Thorium can also use
-the generic Chrome extension bucket. For each fork, a dedicated bucket
+the generic Chrome extension bucket. For the first five, a dedicated bucket
 explicitly supplied in `bid_browsers` takes precedence over the Chrome bucket,
 regardless of list order. This is bucket-presence precedence, not gap filling:
 if the dedicated bucket has no events for an interval, the generic bucket is
 not used for that fork during that interval. As before, the first supplied
 bucket for each browser is used; callers must select the appropriate host's
-buckets.
+buckets. Atlas, Comet, Roar and Thorium have no watcher ID of their own and
+count only through the Chrome bucket.
 
 Zen and Floorp can have a bucket of their own and older events in the Firefox
 bucket. Both are used, and time that is in both counts once.

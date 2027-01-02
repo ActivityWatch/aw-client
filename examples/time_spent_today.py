@@ -19,7 +19,7 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Dict, List, Optional
 
 from aw_client import ActivityWatchClient
-from aw_client.queries import DesktopQueryParams, browserEvents
+from aw_client.queries import DesktopQueryParams, browserEvents, escape_doublequote
 
 
 def browser_buckets(buckets: Dict[str, dict], hostname: str) -> List[str]:
@@ -42,8 +42,12 @@ def active_time_query(
     browsers: List[str],
     always_active: Optional[str],
 ) -> str:
+    # The name of the computer is in the names of the buckets, and can have a quote in it
+    bid_afk = escape_doublequote(bid_afk)
+    bid_window = escape_doublequote(bid_window or "")
+    browsers = [escape_doublequote(bid) for bid in browsers]
     params = DesktopQueryParams(
-        bid_window=bid_window or "", bid_afk=bid_afk, bid_browsers=browsers
+        bid_window=bid_window, bid_afk=bid_afk, bid_browsers=browsers
     )
     windows = f'flood(query_bucket("{bid_window}"))' if bid_window else "[]"
     query = f"""
@@ -59,7 +63,7 @@ def active_time_query(
         closed = (
             always_active + "(?:)" if always_active.endswith("\\") else always_active
         )
-        pattern = closed.replace('"', '\\"')
+        pattern = escape_doublequote(closed)
         for key in ("app", "title"):
             query += f"""
     always_active = filter_keyvals_regex(events, "{key}", "{pattern}");

@@ -564,6 +564,7 @@ _CHROME_FORK_REGEX = {
     "chromium": r"(ungoogled[-_ ]?)?chromium",
     "arc": r"arc(\.exe)?$",
     "atlas": r"chatgpt[-_ ]?atlas(\.exe)?$",
+    "brave": r"brave",
     "comet": r"comet(\.exe)?$",
     "dia": r"dia(\.exe)?$",
     "helium": r"helium(\.exe)?$",

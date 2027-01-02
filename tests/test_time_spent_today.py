@@ -235,6 +235,18 @@ def test_always_active_apps_count(run_example, local_timezone, pattern, expected
     assert output == f"Total time spent on computer today: {expected}"
 
 
+def test_a_quote_in_the_name_of_the_computer(run_example, local_timezone, monkeypatch):
+    local_timezone("UTC")
+    host = 'desk"work'
+    monkeypatch.setattr(socket, "gethostname", lambda: host)
+    for name, prefix in [("WINDOW", "window"), ("AFK", "afk")]:
+        monkeypatch.setitem(globals(), name, f"aw-watcher-{prefix}_{host}")
+    monkeypatch.setitem(globals(), "HOST", host)
+    browsers = [(f"aw-watcher-web-firefox_{host}", host, [tab(10, 40)])]
+    output, _ = run_example(NOON, **TYPED_THEN_WATCHED, browsers=browsers)
+    assert output == "Total time spent on computer today: 0:40:00"
+
+
 def test_says_which_data_is_missing(run_example, local_timezone):
     local_timezone("UTC")
     with pytest.raises(SystemExit, match="No data from aw-watcher-afk on a"):
