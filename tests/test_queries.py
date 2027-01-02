@@ -20,9 +20,11 @@ from aw_client.queries import (
     AndroidQueryParams,
     DesktopQueryParams,
     browserEvents,
+    browsersWithAllBuckets,
     browsersWithBuckets,
     canonicalEvents,
     canonicalMultideviceEvents,
+    customBrowsersWithBuckets,
     fullDesktopQuery,
     isAndroidParams,
     isDesktopParams,
@@ -416,6 +418,34 @@ def test_discovery_priority_uses_selected_buckets():
     ]
 
 
+def test_discovery_order_on_aw_server_rust():
+    """aw-server-rust leaves last_updated empty and has the time in metadata.end."""
+
+    def meta(btype: str, hostname: str, end: Optional[str]) -> dict:
+        return {
+            "type": btype,
+            "hostname": hostname,
+            "last_updated": None,
+            "metadata": {"start": None, "end": end},
+        }
+
+    buckets = {
+        "aw-watcher-window_a-new": meta("currentwindow", "a-new", "2026-09-01"),
+        "aw-watcher-afk_a-new": meta("afkstatus", "a-new", "2026-09-01"),
+        # The same computer's window bucket from before it was renamed, and an empty one
+        "aw-watcher-window_a-older-name": meta("currentwindow", "a-new", "2022-01-01"),
+        "aw-watcher-window_a-unused": meta("currentwindow", "a-new", None),
+        "aw-watcher-window_b-old": meta("currentwindow", "b-old", "2023-01-01"),
+        "aw-watcher-afk_b-old": meta("afkstatus", "b-old", "2023-01-01"),
+    }
+    for order in (list(buckets), list(reversed(buckets))):
+        params = multideviceHostParams({bid: buckets[bid] for bid in order})
+        assert [p.bid_window for p in params if isDesktopParams(p)] == [
+            "aw-watcher-window_a-new",
+            "aw-watcher-window_b-old",
+        ]
+
+
 def test_discovery_unknown_hostname_falls_back_to_data():
     buckets = {
         "aw-import-screentime_ipad": {
@@ -794,6 +824,90 @@ def test_firefox_fork_with_its_own_bucket_is_counted_once(datastore):
         e["data"]["url"]: e["duration"].total_seconds() / 60
         for e in result["browser"]["urls"]
     } == {"https://zen.test/": 20, "https://firefox.test/": 20}
+
+
+def _browser_minutes(
+    ds: Datastore, app: str, web: Dict[str, List[Tuple[int, int]]]
+) -> Dict[str, float]:
+    """Minutes per URL, with the app in front for 60 minutes and events in the given buckets"""
+    _insert(
+        ds, "aw-watcher-window_desk", "currentwindow", "desk", [(0, 60, {"app": app})]
+    )
+    _insert(
+        ds, "aw-watcher-afk_desk", "afkstatus", "desk", [(0, 5, {"status": "not-afk"})]
+    )
+    for bid, spans in web.items():
+        data = {"url": f"https://{bid}/", "audible": True}
+        _insert(ds, bid, "web.tab.current", "desk", [(a, b, data) for a, b in spans])
+    params = DesktopQueryParams(
+        bid_window="aw-watcher-window_desk",
+        bid_afk="aw-watcher-afk_desk",
+        bid_browsers=list(web),
+        classes=CLASSES,
+    )
+    result = query2.query("test", fullDesktopQuery(params), _t(-60), _t(24 * 60), ds)
+    urls = {
+        e["data"]["url"][len("https://") : -1]: e["duration"].total_seconds() / 60
+        for e in result["browser"]["urls"]
+    }
+    # The events play sound, so all their time is active, too
+    active = {m for spans in web.values() for a, b in spans for m in range(a, b)}
+    expected = len(active | set(range(5))) if urls else 5
+    assert result["window"]["duration"].total_seconds() / 60 == expected
+    return urls
+
+
+@pytest.mark.parametrize(
+    "app,browser", [("firefox", "firefox"), ("mullvadbrowser.exe", "mullvad")]
+)
+def test_every_bucket_of_a_browser_counts_once(datastore, app, browser):
+    a, b, c = (f"aw-watcher-web-{browser}_desk{x}" for x in ("", "_work", "_old"))
+    web = {a: [(0, 20)], b: [(10, 30)], c: [(25, 40)]}
+    assert _browser_minutes(datastore, app, web) == {a: 20, b: 10, c: 10}
+
+
+@pytest.mark.parametrize(
+    "app,name,generic",
+    [
+        ("waterfox-default", "waterfox", "firefox"),
+        ("thorium.exe", "thorium", "chrome"),
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_typed_in_browser_name(datastore, app, name, generic, reverse):
+    """Its own bucket comes first, the generic one has what was recorded before."""
+    own, old = f"aw-watcher-web-{name}_desk", f"aw-watcher-web-{generic}_desk"
+    web = {own: [(20, 50)], old: [(0, 30)]}
+    if reverse:
+        web = dict(reversed(list(web.items())))
+    assert _browser_minutes(datastore, app, web) == {own: 30, old: 20}
+
+
+@pytest.mark.parametrize(
+    "app,name", [("unknown", "unknown"), ("Radial", "radia"), ("Gradia", "radia")]
+)
+def test_typed_in_browser_name_leaves_other_apps_out(datastore, app, name):
+    web = {f"aw-watcher-web-{name}_desk": [(0, 60)]}
+    assert _browser_minutes(datastore, app, web) == {}
+
+
+def test_all_buckets_of_a_browser_in_the_given_order():
+    a, b = "aw-watcher-web-firefox_desk", "aw-watcher-web-firefox-synced-from-desk"
+    c = "aw-watcher-web-chrome_desk"
+    assert dict(browsersWithAllBuckets([b, c, a])) == {"firefox": [b, a], "chrome": [c]}
+    # Other programs put this ID into a query, so it stays a single one
+    assert dict(browsersWithBuckets([b, c, a])) == {"firefox": b, "chrome": c}
+
+
+def test_custom_browsers_are_those_without_a_known_name():
+    bids = [
+        "aw-watcher-web-waterfox_desk",
+        "aw-watcher-web-firefox_desk",
+        "aw-watcher-web-waterfox-synced-from-desk",
+        "aw-watcher-web-unknown_desk",
+        "aw-watcher-android-web-chrome_desk",
+    ]
+    assert customBrowsersWithBuckets(bids) == [("waterfox", [bids[0], bids[2]])]
 
 
 @pytest.mark.parametrize(

@@ -88,8 +88,8 @@ Browser buckets are scoped to `HOSTNAME`. Buckets that report no hostname (or
 `unknown`) cannot be attributed to a machine, so they are excluded by default — on a
 server collecting from several machines they may belong to a different host. A synced
 bucket (its name ends in `-synced-from-HOST`) counts for the machine it comes from. If you
-run a single-machine server and want those legacy buckets counted, opt in (only for
-browsers that have no bucket of `HOSTNAME`'s own):
+run a single-machine server and want those legacy buckets counted, opt in. They
+count only for time in which `HOSTNAME`'s own bucket of that browser has nothing:
 
 ```bash
 aw-client summary HOSTNAME --start 2026-08-17 --stop 2026-08-18 --include-legacy-buckets
@@ -187,10 +187,16 @@ the generic Chrome extension bucket. For the first five, a dedicated bucket
 explicitly supplied in `bid_browsers` takes precedence over the Chrome bucket,
 regardless of list order. This is bucket-presence precedence, not gap filling:
 if the dedicated bucket has no events for an interval, the generic bucket is
-not used for that fork during that interval. As before, the first supplied
-bucket for each browser is used; callers must select the appropriate host's
-buckets. Atlas, Comet, Roar and Thorium have no watcher ID of their own and
-count only through the Chrome bucket.
+not used for that fork during that interval.
+
+All supplied buckets of a browser are used, for example an old one and the
+current one. Time that is in several of them counts once, and the first supplied
+bucket wins. Callers must select the appropriate host's buckets.
+
+A browser name that is not in `browser_appnames`, typed in by hand in the
+extension's settings (`aw-watcher-web-waterfox`), counts for the apps that have
+it as a word in their name. Where the Firefox or Chrome bucket has the same time,
+the browser's own bucket wins. `aw-watcher-web-unknown` is never used.
 
 Zen and Floorp can have a bucket of their own and older events in the Firefox
 bucket. Both are used, and time that is in both counts once.
