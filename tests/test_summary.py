@@ -185,8 +185,8 @@ def test_find_browser_buckets_matches_the_shared_hostname_ladder():
     )
 
 
-def test_legacy_bucket_does_not_replace_the_hosts_own():
-    """The query takes the first bucket of each browser."""
+def test_legacy_bucket_comes_after_the_hosts_own():
+    """Where two buckets of a browser cover the same time, the query takes the first."""
     web = {"type": "web.tab.current"}
     buckets = {
         "aw-watcher-web-firefox": {**web, "hostname": "unknown"},
@@ -196,8 +196,8 @@ def test_legacy_bucket_does_not_replace_the_hosts_own():
     found = find_browser_buckets(buckets, "laptop", include_legacy=True)
 
     assert dict(queries.browsersWithBuckets(found)) == {
-        "firefox": "aw-watcher-web-firefox_laptop",
-        "chrome": "aw-watcher-web-chrome",
+        "firefox": ["aw-watcher-web-firefox_laptop", "aw-watcher-web-firefox"],
+        "chrome": ["aw-watcher-web-chrome"],
     }
 
 

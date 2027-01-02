@@ -30,8 +30,8 @@ def find_browser_buckets(
     machine's browsing domains. They are excluded unless the caller opts in with
     ``include_legacy``, which is only safe on a single-machine server.
 
-    The host's own buckets come first: the query takes one bucket per browser,
-    so a legacy bucket only fills in for a browser that has none of its own.
+    The host's own buckets come first: where two buckets of a browser cover the
+    same time, the query takes the first, so a legacy bucket only fills the gaps.
     """
     own, legacy = set(), set()
     for bucket_id, bucket in buckets.items():

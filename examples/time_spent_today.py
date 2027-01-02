@@ -25,7 +25,7 @@ from aw_client.queries import DesktopQueryParams, browserEvents, escape_doublequ
 
 def browser_buckets(buckets: Dict[str, dict], hostname: str) -> List[str]:
     browsers = [b for b in buckets.values() if b["type"] == "web.tab.current"]
-    # A browser can have an old bucket, too. The query takes the first one.
+    # A browser can have an old bucket, too. aw-client 0.5.15 reads only the first one.
     # aw-server calls the time of the last event last_updated, aw-server-rust metadata.end.
     browsers.sort(
         key=lambda b: b.get("last_updated") or b.get("metadata", {}).get("end") or "",

@@ -336,6 +336,15 @@ def _bucket_hostname(bid: str, bucket: Dict[str, Any]) -> Optional[str]:
     return next((h for h in candidates if h and h != "unknown"), None)
 
 
+def _last_updated(bucket: Dict[str, Any]) -> str:
+    """When the bucket's last event ended, "" if unknown.
+
+    aw-server calls it ``last_updated``. In aw-server-rust that is always null,
+    and the time is in ``metadata.end``.
+    """
+    return bucket.get("last_updated") or (bucket.get("metadata") or {}).get("end") or ""
+
+
 def _base_bucket_id(bid: str) -> str:
     """Bucket ID without any ``-synced-from-<host>`` suffix."""
     return bid.split(_SYNCED_FROM, 1)[0]
@@ -360,7 +369,7 @@ def _rank_buckets(
             base == prefix.rstrip("_") or base.startswith(prefix)
             for prefix in canonical_prefixes
         )
-        return (canonical, _SYNCED_FROM not in bid, bucket.get("last_updated") or "")
+        return (canonical, _SYNCED_FROM not in bid, _last_updated(bucket))
 
     return sorted(candidates, key=rank, reverse=True)
 
@@ -453,7 +462,7 @@ def multideviceHostParams(
             selected = [android]
         else:
             continue
-        last_updated[hostname] = max(b.get("last_updated") or "" for _, b in selected)
+        last_updated[hostname] = max(_last_updated(b) for _, b in selected)
 
     if hosts is not None:
         for host in hosts:
@@ -475,25 +484,57 @@ def pretty_query(query: str) -> str:
     return "\n".join([line.strip() for line in query.split("\n") if line.strip()])
 
 
-def _browser_in_buckets(browser: str, browserbuckets: List[str]) -> Optional[str]:
+def _buckets_by_browser(browserbuckets: List[str]) -> Dict[str, List[str]]:
+    """Groups bucket IDs by the browser's name in them, which the extension writes as [a-z]+"""
+    by_browser: Dict[str, List[str]] = {}
     for bucket in browserbuckets:
         # Match only the watcher part of the ID (e.g. "aw-watcher-web-firefox"),
         # not the hostname suffix, which may itself contain a browser name.
         watcher = _base_bucket_id(bucket).split("_", 1)[0]
-        if watcher == f"aw-watcher-web-{browser}":
-            return bucket
-    return None
+        match = re.fullmatch(r"aw-watcher-web-([a-z]+)", watcher)
+        if match:
+            by_browser.setdefault(match[1], []).append(bucket)
+    return by_browser
 
 
-def browsersWithBuckets(browserbuckets: List[str]) -> List[Tuple[str, str]]:
-    """Returns a list of (browserName, bucketId) pairs for found browser buckets"""
-    browsername_to_bucketid: List[Tuple[str, Optional[str]]] = [
-        (browserName, _browser_in_buckets(browserName, browserbuckets))
+def browsersWithBuckets(browserbuckets: List[str]) -> List[Tuple[str, List[str]]]:
+    """Returns a list of (browserName, bucketIds) pairs for found browser buckets"""
+    by_browser = _buckets_by_browser(browserbuckets)
+    return [
+        (browserName, by_browser[browserName])
         for browserName in browser_appnames
+        if browserName in by_browser
     ]
 
-    # Only return browsers for which a bucket could be found
-    return [t for t in browsername_to_bucketid if t[1]]  # type: ignore
+
+def customBrowsersWithBuckets(browserbuckets: List[str]) -> List[Tuple[str, List[str]]]:
+    """The same for browsers not in browser_appnames, whose name was typed into the extension's settings"""
+    # "unknown" is what the extension calls a browser it can't detect, and
+    # aw-watcher-window an app it can't detect, so it identifies nothing.
+    return [
+        (browserName, bucketIds)
+        for browserName, bucketIds in _buckets_by_browser(browserbuckets).items()
+        if browserName not in browser_appnames and browserName != "unknown"
+    ]
+
+
+def _focused_browser_events(
+    browserName: str, bucketIds: List[str], pattern: str
+) -> str:
+    """Query code for ``events_<browserName>``: its events while a window matching pattern was in front"""
+    events = f"events_{browserName}"
+    # Several buckets can cover the same time. Count it once; the first bucket wins.
+    code = f"""
+          {events} = flood(query_bucket("{bucketIds[0]}"));"""
+    for bucketId in bucketIds[1:]:
+        code += f"""
+          {events} = union_no_overlap({events}, flood(query_bucket("{bucketId}")));"""
+    # Query strings keep backslashes as they are, so undo json's escaping.
+    pattern_str = json.dumps(pattern, ensure_ascii=False).replace("\\\\", "\\")
+    return f"""{code}
+          window_{browserName} = filter_keyvals_regex(events, "app", {pattern_str});
+          {events} = filter_period_intersect({events}, window_{browserName});
+          {events} = split_url_events({events});"""
 
 
 def browserEvents(params: DesktopQueryParams) -> str:
@@ -502,7 +543,7 @@ def browserEvents(params: DesktopQueryParams) -> str:
 
     browsers = browsersWithBuckets(params.bid_browsers)
     dedicated = {browser for browser, _ in browsers}
-    for browserName, bucketId in browsers:
+    for browserName, bucketIds in browsers:
         appnames = list(browser_appnames[browserName])
         if browserName == "chrome":
             # Chromium forks can use the Chrome extension's generic bucket.
@@ -512,11 +553,9 @@ def browserEvents(params: DesktopQueryParams) -> str:
                 if fork not in dedicated:
                     appnames.extend(browser_appnames[fork])
         # One filter for names and pattern: events found by both would count twice
-        # on aw-server v0.13. Query strings keep backslashes as they are, so undo
-        # json's escaping.
-        pattern_str = json.dumps(
-            _appname_regex(browserName, appnames, dedicated), ensure_ascii=False
-        ).replace("\\\\", "\\")
+        # on aw-server v0.13.
+        pattern = _appname_regex(browserName, appnames, dedicated)
+        code += _focused_browser_events(browserName, bucketIds, pattern)
         # The firefox bucket can hold the same time as a fork's own bucket, and
         # alone has what the fork recorded before extension 0.6.1 knew its name.
         merge = (
@@ -525,11 +564,17 @@ def browserEvents(params: DesktopQueryParams) -> str:
             else "concat"
         )
         code += f"""
-          events_{browserName} = flood(query_bucket("{bucketId}"));
-          window_{browserName} = filter_keyvals_regex(events, "app", {pattern_str});
-          events_{browserName} = filter_period_intersect(events_{browserName}, window_{browserName});
-          events_{browserName} = split_url_events(events_{browserName});
           browser_events = {merge}(browser_events, events_{browserName});
+          browser_events = sort_by_timestamp(browser_events);
+        """
+    for browserName, bucketIds in customBrowsersWithBuckets(params.bid_browsers):
+        # The name as a word: waterfox finds "Waterfox.exe", "waterfox-default" and
+        # "net.waterfox.waterfox", but dia not "Dialog". Same as in aw-webui.
+        pattern = f"(?i)(^|[^a-z]){browserName}(browser)?([^a-z]|$)"
+        code += _focused_browser_events(browserName, bucketIds, pattern)
+        # The firefox and chrome buckets can hold the same time: prefer the browser's own.
+        code += f"""
+          browser_events = union_no_overlap(events_{browserName}, browser_events);
           browser_events = sort_by_timestamp(browser_events);
         """
     return code
