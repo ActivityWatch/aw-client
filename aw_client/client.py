@@ -94,8 +94,8 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-class _BasicAuth(req.auth.AuthBase):
-    """Send a fixed ``Authorization: Basic`` value.
+class _FixedAuthorization(req.auth.AuthBase):
+    """Send a fixed ``Authorization`` value.
 
     Passed as ``auth=`` so Requests does not replace it with a ``~/.netrc``
     entry for the same host, which it does for a header set by hand.
@@ -347,14 +347,19 @@ class ActivityWatchClient:
             )
             server_port = port or server_config.get("port", _config["server"]["port"])
             self.server_address = f"{protocol}://{server_host}:{server_port}"
-        self.server_api_key = load_local_server_api_key(
-            str(server_host), server_port, profile=resolved
-        )
+        configured_api_key = str(server_config.get("api_key") or "")
+        if "\r" in configured_api_key or "\n" in configured_api_key:
+            raise ValueError("api_key in aw-client.toml must not contain line breaks")
         self._basic_auth = _basic_auth_header(server_config)
-        if self._basic_auth:
+        if self._basic_auth and configured_api_key:
+            raise ValueError(
+                "api_key and auth_user/auth_password are both set in "
+                "aw-client.toml: use one or the other"
+            )
+        if self._basic_auth or configured_api_key:
             # The login belongs to the server configured next to it. A host or
             # port given by the caller can select another server, which must
-            # not receive the password.
+            # not receive the password or key.
             if baseurl:
                 login_for_destination = use_baseurl
             else:
@@ -365,11 +370,18 @@ class ActivityWatchClient:
                 )
             if not login_for_destination:
                 logger.warning(
-                    "Not sending the auth_user/auth_password from aw-client.toml "
+                    "Not sending the %s from aw-client.toml "
                     "to %s: it is for the configured server, not this one",
+                    "api_key" if configured_api_key else "auth_user/auth_password",
                     self.server_address,
                 )
                 self._basic_auth = None
+                configured_api_key = ""
+        # A key set by hand wins: 127.0.0.1 can be a tunnel to another machine,
+        # whose key differs from the one of the server installed here.
+        self.server_api_key = configured_api_key or load_local_server_api_key(
+            str(server_host), server_port, profile=resolved
+        )
         if self._basic_auth and self.server_api_key:
             # Both go in the Authorization header, so only one can be sent.
             raise ValueError(
@@ -377,12 +389,13 @@ class ActivityWatchClient:
                 f"{server_host}:{server_port} has an API key: use one or the other"
             )
         if (
-            self._basic_auth
+            (self._basic_auth or configured_api_key)
             and urlsplit(self.server_address).scheme != "https"
             and not _is_loopback_host(server_host)
         ):
             logger.warning(
-                "auth_password is sent unencrypted over http to %s; use an https baseurl",
+                "%s is sent unencrypted over http to %s; use an https baseurl",
+                "api_key" if configured_api_key else "auth_password",
                 server_host,
             )
         # A local server must never be reached through a system proxy: NO_PROXY
@@ -457,8 +470,10 @@ class ActivityWatchClient:
         return request_headers
 
     def _auth(self) -> Optional[req.auth.AuthBase]:
-        if self._basic_auth and not self.server_api_key:
-            return _BasicAuth(self._basic_auth)
+        if self.server_api_key:
+            return _FixedAuthorization(f"Bearer {self.server_api_key}")
+        if self._basic_auth:
+            return _FixedAuthorization(self._basic_auth)
         return None
 
     @always_raise_for_request_errors
